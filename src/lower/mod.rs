@@ -549,8 +549,9 @@ struct Lowerer<'a> {
     /// an inlined function body so its identifiers cannot resolve to caller
     /// locals that shadow file-scope functions.
     scope_floor: usize,
-    break_stack: Vec<(BlockId, usize)>,
-    continue_stack: Vec<(BlockId, usize)>,
+    /// (target block, VLA snapshot depth, cleanup depth to unwind to)
+    break_stack: Vec<(BlockId, usize, usize)>,
+    continue_stack: Vec<(BlockId, usize, usize)>,
     /// VLA rsp snapshot slots (index 0 = function base when present).
     vla_snaps: Vec<ValueId>,
     vla_bound_cache: HashMap<Span, ValueId>,
@@ -560,6 +561,9 @@ struct Lowerer<'a> {
     vla_size_cache: HashMap<u32, ValueId>,
     switch_stack: Vec<SwitchCtx>,
     labels: HashMap<String, BlockId>,
+    /// Lexical scope depth (`scopes.len()`) of each goto label in the current
+    /// function or inline expansion, for cleanups of exited scopes.
+    label_depths: HashMap<String, usize>,
     goto_labels: Vec<String>,
     cur_ret: Type,
     cur_fn_name: String,
@@ -1326,6 +1330,107 @@ fn collect_label_addrs_expr(e: &Expr, out: &mut Vec<String>) {
         _ => {}
     }
     each_sub_expr(e, &mut |sub| collect_label_addrs_expr(sub, out));
+}
+
+/// Record each goto label's lexical scope depth, mirroring the scope pushes
+/// in `lower_stmt` (Compound and For push a scope; statement expressions push
+/// one inside expressions). Function body top level starts at depth 1.
+fn collect_label_depths_stmt(s: &Stmt, depth: usize, out: &mut HashMap<String, usize>) {
+    match &s.kind {
+        StmtKind::Expr(Some(e)) => collect_label_depths_expr(e, depth, out),
+        StmtKind::Expr(None) | StmtKind::Break | StmtKind::Continue | StmtKind::Goto(_) => {}
+        StmtKind::Compound(list) => {
+            for st in list {
+                collect_label_depths_stmt(st, depth + 1, out);
+            }
+        }
+        StmtKind::Decl(d) => {
+            if let Some(init) = &d.init {
+                collect_label_depths_init(init, depth, out);
+            }
+        }
+        StmtKind::If { cond, then_s, else_s } => {
+            collect_label_depths_expr(cond, depth, out);
+            collect_label_depths_stmt(then_s, depth, out);
+            if let Some(es) = else_s {
+                collect_label_depths_stmt(es, depth, out);
+            }
+        }
+        StmtKind::While { cond, body } => {
+            collect_label_depths_expr(cond, depth, out);
+            collect_label_depths_stmt(body, depth, out);
+        }
+        StmtKind::DoWhile { body, cond } => {
+            collect_label_depths_stmt(body, depth, out);
+            collect_label_depths_expr(cond, depth, out);
+        }
+        StmtKind::For { init, cond, post, body } => {
+            let d = depth + 1;
+            if let Some(i) = init {
+                // Multi-declarator for-init is a synthetic Compound lowered
+                // directly in the for scope (no extra scope).
+                if let StmtKind::Compound(list) = &i.kind {
+                    for st in list {
+                        collect_label_depths_stmt(st, d, out);
+                    }
+                } else {
+                    collect_label_depths_stmt(i, d, out);
+                }
+            }
+            if let Some(c) = cond {
+                collect_label_depths_expr(c, d, out);
+            }
+            if let Some(p) = post {
+                collect_label_depths_expr(p, d, out);
+            }
+            collect_label_depths_stmt(body, d, out);
+        }
+        StmtKind::Switch { cond, body } => {
+            collect_label_depths_expr(cond, depth, out);
+            collect_label_depths_stmt(body, depth, out);
+        }
+        StmtKind::Case { expr, stmt } => {
+            collect_label_depths_expr(expr, depth, out);
+            collect_label_depths_stmt(stmt, depth, out);
+        }
+        StmtKind::CaseRange { lo, hi, stmt } => {
+            collect_label_depths_expr(lo, depth, out);
+            collect_label_depths_expr(hi, depth, out);
+            collect_label_depths_stmt(stmt, depth, out);
+        }
+        StmtKind::Default(stmt) => collect_label_depths_stmt(stmt, depth, out),
+        StmtKind::Return(Some(e)) => collect_label_depths_expr(e, depth, out),
+        StmtKind::Return(None) => {}
+        StmtKind::GotoExpr(e) => collect_label_depths_expr(e, depth, out),
+        StmtKind::Label { name, stmt } => {
+            out.insert(name.clone(), depth);
+            collect_label_depths_stmt(stmt, depth, out);
+        }
+        StmtKind::StaticAssert { cond, .. } => collect_label_depths_expr(cond, depth, out),
+        StmtKind::NestedFunc(_) => {}
+    }
+}
+
+fn collect_label_depths_init(init: &Initializer, depth: usize, out: &mut HashMap<String, usize>) {
+    match init {
+        Initializer::Expr(e) => collect_label_depths_expr(e, depth, out),
+        Initializer::List(items) => {
+            for it in items {
+                collect_label_depths_init(&it.value, depth, out);
+            }
+        }
+    }
+}
+
+fn collect_label_depths_expr(e: &Expr, depth: usize, out: &mut HashMap<String, usize>) {
+    match &e.kind {
+        ExprKind::StmtExpr { body } => {
+            for st in body {
+                collect_label_depths_stmt(st, depth + 1, out);
+            }
+        }
+        _ => each_sub_expr(e, &mut |sub| collect_label_depths_expr(sub, depth, out)),
+    }
 }
 
 #[cfg(test)]

@@ -257,6 +257,7 @@ impl<'a> Lowerer<'a> {
             }
             self.lower_stmt(s);
         }
+        self.leave_cleanup_scope(self.scopes.len() - 1, span);
         self.scopes.pop(); self.nested_scopes.pop();
         match result {
             Some(lv) => lv,

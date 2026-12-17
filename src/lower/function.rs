@@ -21,6 +21,7 @@ impl<'a> Lowerer<'a> {
         self.vla_size_cache.clear();
         self.switch_stack.clear();
         self.labels.clear();
+        self.label_depths.clear();
         self.goto_labels.clear();
         self.cleanups.clear();
         self.cur_ret = ret_ty.clone();
@@ -49,6 +50,9 @@ impl<'a> Lowerer<'a> {
             collect_label_addrs_stmt(s, &mut goto_names);
         }
         self.goto_labels = goto_names;
+        for s in &body {
+            collect_label_depths_stmt(s, 1, &mut self.label_depths);
+        }
 
         let span = fd.span;
         // Nested function: snapshot the static chain from %r10 (set by
@@ -128,6 +132,8 @@ impl<'a> Lowerer<'a> {
         self.scopes.clear();
         self.nested_scopes.clear();
         self.scope_floor = 0;
+        self.cleanups.clear();
+        self.label_depths.clear();
         // error/warning attribute diagnostics are reported by the driver
         // after optimization (calls the optimizer proves dead, e.g. kernel
         // FIELD_PREP bad-mask guards, must not diagnose).
@@ -212,7 +218,7 @@ impl<'a> Lowerer<'a> {
                         for st in list.iter() {
                             self.lower_stmt(st);
                         }
-                        self.run_cleanups_to(self.scopes.len() - 1, span);
+                        self.leave_cleanup_scope(self.scopes.len() - 1, span);
                         self.restore_snaps_to(snap_depth, span);
                         self.scopes.pop(); self.nested_scopes.pop();
                     }
@@ -272,8 +278,9 @@ impl<'a> Lowerer<'a> {
                         self.switch_to_block(cond_b);
                         self.eval_cond_branch(cond, body_b, exit_b, span);
                         self.switch_to_block(body_b);
-                        self.break_stack.push((exit_b, self.vla_snaps.len()));
-                        self.continue_stack.push((cond_b, self.vla_snaps.len()));
+                        let cleanup_depth = self.scopes.len();
+                        self.break_stack.push((exit_b, self.vla_snaps.len(), cleanup_depth));
+                        self.continue_stack.push((cond_b, self.vla_snaps.len(), cleanup_depth));
                         self.lower_stmt(body);
                         self.break_stack.pop();
                         self.continue_stack.pop();
@@ -286,8 +293,9 @@ impl<'a> Lowerer<'a> {
                         let exit_b = self.new_block(None);
                         self.br(body_b);
                         self.switch_to_block(body_b);
-                        self.break_stack.push((exit_b, self.vla_snaps.len()));
-                        self.continue_stack.push((cond_b, self.vla_snaps.len()));
+                        let cleanup_depth = self.scopes.len();
+                        self.break_stack.push((exit_b, self.vla_snaps.len(), cleanup_depth));
+                        self.continue_stack.push((cond_b, self.vla_snaps.len(), cleanup_depth));
                         self.lower_stmt(body);
                         self.break_stack.pop();
                         self.continue_stack.pop();
@@ -298,6 +306,7 @@ impl<'a> Lowerer<'a> {
                     }
                     StmtKind::For { init, cond, post, body } => {
                         self.scopes.push(HashMap::new()); self.nested_scopes.push(HashMap::new());
+                        let for_depth = self.scopes.len();
                         if let Some(init_s) = init.as_deref() {
                             // Synthetic Compound from multi-declarator for-init:
                             // its declarations belong to the for scope, not a
@@ -318,6 +327,7 @@ impl<'a> Lowerer<'a> {
                                     self.br(merge_b);
                                     self.lower_dead_labels(body, Some(merge_b));
                                     self.switch_to_block(merge_b);
+                                    self.leave_cleanup_scope(for_depth - 1, span);
                                     self.scopes.pop(); self.nested_scopes.pop();
                                     return;
                                 }
@@ -335,8 +345,8 @@ impl<'a> Lowerer<'a> {
                             self.set_term(Terminator::Br(body_b));
                         }
                         self.switch_to_block(body_b);
-                        self.break_stack.push((exit_b, self.vla_snaps.len()));
-                        self.continue_stack.push((post_b.unwrap_or(cond_b), self.vla_snaps.len()));
+                        self.break_stack.push((exit_b, self.vla_snaps.len(), for_depth));
+                        self.continue_stack.push((post_b.unwrap_or(cond_b), self.vla_snaps.len(), for_depth));
                         self.lower_stmt(body);
                         self.break_stack.pop();
                         self.continue_stack.pop();
@@ -347,6 +357,7 @@ impl<'a> Lowerer<'a> {
                             self.br(cond_b);
                         }
                         self.switch_to_block(exit_b);
+                        self.leave_cleanup_scope(for_depth - 1, span);
                         self.scopes.pop(); self.nested_scopes.pop();
                     }
                     StmtKind::Switch { cond, body } => {
@@ -396,7 +407,8 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     StmtKind::Break => {
-                        if let Some(&(t, depth)) = self.break_stack.last() {
+                        if let Some(&(t, depth, cleanup_depth)) = self.break_stack.last() {
+                            self.run_cleanups_to(cleanup_depth, span);
                             self.restore_snaps_to(depth, span);
                             self.br(t);
                         } else {
@@ -404,7 +416,8 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     StmtKind::Continue => {
-                        if let Some(&(t, depth)) = self.continue_stack.last() {
+                        if let Some(&(t, depth, cleanup_depth)) = self.continue_stack.last() {
+                            self.run_cleanups_to(cleanup_depth, span);
                             self.restore_snaps_to(depth, span);
                             self.br(t);
                         } else {
@@ -412,6 +425,8 @@ impl<'a> Lowerer<'a> {
                         }
                     }
                     StmtKind::Goto(name) => {
+                        let target_depth = self.label_depths.get(name).copied().unwrap_or(0);
+                        self.run_cleanups_to(target_depth, span);
                         let b = self.label_block_for(name);
                         self.emit_restore_all_snaps(span);
                         self.br(b);
@@ -656,7 +671,7 @@ impl<'a> Lowerer<'a> {
         } else {
             self.set_term(Terminator::Switch { val: switch_val, default: default_block, cases: cases_term });
         }
-        self.break_stack.push((exit_b, self.vla_snaps.len()));
+        self.break_stack.push((exit_b, self.vla_snaps.len(), self.scopes.len()));
         self.switch_stack.push(SwitchCtx { blocks: blocks_map, default_block });
         self.switch_to_block(entry_b);
         self.lower_stmt(body);

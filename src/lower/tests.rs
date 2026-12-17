@@ -443,3 +443,351 @@ fn returning_calls_and_unreachable_builtin_preserved() {
     let dead = noreturn_func(&ir, "dead");
     assert!(noreturn_has_ret(dead), "__builtin_unreachable() must fall through like a no-op");
 }
+
+fn lower_src_pruned(src: &str) -> IrModule {
+    let mut m = lower_src(src, false);
+    let model = DataModel::x86_64();
+    crate::opt::optimize(&mut m, crate::opt::OptLevel::O0, &model);
+    m
+}
+
+fn cleanup_function<'a>(m: &'a IrModule, name: &str) -> &'a crate::ir::IrFunction {
+    m.functions
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("missing function {name}"))
+}
+
+/// Direct calls to global symbols as (block, callee) in block/instruction order.
+fn direct_call_names(f: &crate::ir::IrFunction) -> Vec<(BlockId, String)> {
+    let mut globals: std::collections::HashMap<crate::ir::ValueId, String> = std::collections::HashMap::new();
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            if let InstrKind::ConstGlobal(name, 0) = &ins.kind {
+                globals.insert(ins.id, name.clone());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            if let InstrKind::Call { callee, .. } = &ins.kind {
+                if let Some(name) = globals.get(callee) {
+                    out.push((b.id, name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn calls_in_block(calls: &[(BlockId, String)], b: BlockId) -> Vec<String> {
+    calls.iter().filter(|(id, _)| *id == b).map(|(_, n)| n.clone()).collect()
+}
+
+#[test]
+fn cleanup_runs_on_normal_exit_and_early_return_paths() {
+    let m = lower_src_pruned(
+        "extern void d_a(void *);\n\
+         extern void d_b(void *);\n\
+         int h(int x) {\n\
+           int lock = 0;\n\
+           int *p __attribute__((cleanup(d_a))) = &lock;\n\
+           if (x) return 0;\n\
+           return 1;\n\
+         }\n\
+         int both(int x) {\n\
+           int *p __attribute__((cleanup(d_b))) = 0;\n\
+           if (x) return 1; else return 2;\n\
+         }\n\
+         void normal(void) {\n\
+           int *p __attribute__((cleanup(d_a))) = 0;\n\
+         }\n",
+    );
+    for (name, dtor, rets) in [("h", "d_a", 2usize), ("both", "d_b", 2), ("normal", "d_a", 1)] {
+        let f = cleanup_function(&m, name);
+        let calls = direct_call_names(f);
+        let dtor_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == dtor).map(|(b, _)| *b).collect();
+        let ret_blocks: Vec<BlockId> = f
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Terminator::Ret(_)))
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(ret_blocks.len(), rets, "{name}: expected {rets} return blocks, got {ret_blocks:?}");
+        for rb in &ret_blocks {
+            assert!(
+                calls_in_block(&calls, *rb).iter().any(|n| n == dtor),
+                "{name}: return block {rb:?} missing {dtor}; calls={calls:?}"
+            );
+        }
+        assert_eq!(dtor_blocks.len(), rets, "{name}: expected {rets} {dtor} calls, got {calls:?}");
+    }
+}
+
+#[test]
+fn cleanup_orders_nested_scopes_and_both_if_branches() {
+    let m = lower_src_pruned(
+        "extern void d_a(void *);\n\
+         extern void d_b(void *);\n\
+         extern void d_c(void *);\n\
+         int branches(int x) {\n\
+           int a __attribute__((cleanup(d_a))) = 1;\n\
+           if (x) {\n\
+             int b __attribute__((cleanup(d_b))) = 2;\n\
+           } else {\n\
+             int c __attribute__((cleanup(d_c))) = 3;\n\
+           }\n\
+           return 0;\n\
+         }\n\
+         int nested_order(void) {\n\
+           int a __attribute__((cleanup(d_a))) = 1;\n\
+           int b __attribute__((cleanup(d_b))) = 2;\n\
+           return 0;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "branches");
+    let calls = direct_call_names(f);
+    let b_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_b").map(|(b, _)| *b).collect();
+    let c_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_c").map(|(b, _)| *b).collect();
+    let a_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_a").map(|(b, _)| *b).collect();
+    assert_eq!((a_blocks.len(), b_blocks.len(), c_blocks.len()), (1, 1, 1), "calls={calls:?}");
+    assert_ne!(b_blocks[0], c_blocks[0]);
+    assert_ne!(a_blocks[0], b_blocks[0]);
+    assert_ne!(a_blocks[0], c_blocks[0]);
+    let ret = f.blocks.iter().find(|b| b.id == a_blocks[0]).unwrap();
+    assert!(matches!(ret.term, Terminator::Ret(_)));
+    assert_eq!(calls_in_block(&calls, b_blocks[0]), vec!["d_b".to_string()]);
+    assert_eq!(calls_in_block(&calls, c_blocks[0]), vec!["d_c".to_string()]);
+
+    let f = cleanup_function(&m, "nested_order");
+    let calls = direct_call_names(f);
+    let names: Vec<&str> = calls.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(names, vec!["d_b", "d_a"], "later/inner cleanup must run first: {calls:?}");
+}
+
+#[test]
+fn cleanup_runs_on_break_and_continue_from_nested_scopes() {
+    let m = lower_src_pruned(
+        "extern void d_w(void *);\n\
+         extern void d_i(void *);\n\
+         int loop_while(int n) {\n\
+           int r = 0;\n\
+           while (n--) {\n\
+             int w __attribute__((cleanup(d_w))) = 1;\n\
+             {\n\
+               int i __attribute__((cleanup(d_i))) = 2;\n\
+               if (n == 3) continue;\n\
+               if (n == 1) break;\n\
+             }\n\
+             r++;\n\
+           }\n\
+           return r;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "loop_while");
+    let calls = direct_call_names(f);
+    let i_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_i").map(|(b, _)| *b).collect();
+    let w_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_w").map(|(b, _)| *b).collect();
+    assert_eq!(i_blocks.len(), 3, "continue, break and fallthrough each clean inner: {calls:?}");
+    assert_eq!(w_blocks.len(), 3, "continue, break and fallthrough each clean body: {calls:?}");
+    for b in &i_blocks {
+        let names = calls_in_block(&calls, *b);
+        let pos_i = names.iter().position(|n| n == "d_i").unwrap();
+        let pos_w = names
+            .iter()
+            .position(|n| n == "d_w")
+            .unwrap_or_else(|| panic!("block {b:?} cleaned inner but not body: {names:?}"));
+        assert!(pos_i < pos_w, "inner cleanup must precede body cleanup in {b:?}: {names:?}");
+    }
+    let ret_blocks: Vec<BlockId> = f
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Ret(_)))
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(ret_blocks.len(), 1);
+    assert!(calls_in_block(&calls, ret_blocks[0]).is_empty(), "loop cleanups must not leak to return: {calls:?}");
+}
+
+#[test]
+fn cleanup_for_init_scope_exits_on_break_continue_and_normal_exit() {
+    let m = lower_src_pruned(
+        "extern void d_for(void *);\n\
+         extern void d_body(void *);\n\
+         int loop_for(int x) {\n\
+           int success = 0;\n\
+           for (int *g __attribute__((cleanup(d_for))) = 0; g && !success; ) {\n\
+             int v __attribute__((cleanup(d_body))) = 1;\n\
+             if (x == 1) continue;\n\
+             if (x == 2) break;\n\
+             success = 1;\n\
+           }\n\
+           return success;\n\
+         }\n\
+         int const_false(void) {\n\
+           for (int *g __attribute__((cleanup(d_for))) = 0; 0; ) {}\n\
+           return 1;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "loop_for");
+    let calls = direct_call_names(f);
+    let for_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_for").map(|(b, _)| *b).collect();
+    let body_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_body").map(|(b, _)| *b).collect();
+    assert_eq!(for_blocks.len(), 1, "for-init cleanup runs once at loop exit: {calls:?}");
+    assert_eq!(body_blocks.len(), 3, "continue, break and fallthrough clean body var: {calls:?}");
+    for b in &body_blocks {
+        assert!(!for_blocks.contains(b), "for-init cleanup must not run with body cleanup: {calls:?}");
+    }
+    let exit = f.blocks.iter().find(|b| b.id == for_blocks[0]).unwrap();
+    assert!(matches!(exit.term, Terminator::Ret(_)), "for-init cleanup should run at exit before return: {:?}", exit);
+    assert!(calls_in_block(&calls, exit.id).iter().all(|n| n == "d_for"));
+
+    let cf = cleanup_function(&m, "const_false");
+    let cf_calls = direct_call_names(cf);
+    assert_eq!(
+        cf_calls.iter().filter(|(_, n)| n == "d_for").count(),
+        1,
+        "constant-false for still cleans init: {cf_calls:?}"
+    );
+    let cf_ret = cf.blocks.iter().find(|b| matches!(b.term, Terminator::Ret(_))).unwrap();
+    assert!(
+        calls_in_block(&cf_calls, cf_ret.id).iter().any(|n| n == "d_for"),
+        "constant-false for cleanup missing before return: {cf_calls:?}"
+    );
+}
+
+#[test]
+fn cleanup_goto_unwinds_only_exited_scopes() {
+    let m = lower_src_pruned(
+        "extern void d_outer(void *);\n\
+         extern void d_inner(void *);\n\
+         int jump(int x) {\n\
+           int a __attribute__((cleanup(d_outer))) = 1;\n\
+           if (x) {\n\
+             int b __attribute__((cleanup(d_inner))) = 2;\n\
+             goto out;\n\
+           }\n\
+         out:\n\
+           return x;\n\
+         }\n\
+         int same_scope(int x) {\n\
+           int a __attribute__((cleanup(d_outer))) = 1;\n\
+           if (x) goto done;\n\
+         done:\n\
+           return x;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "jump");
+    let calls = direct_call_names(f);
+    let inner_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_inner").map(|(b, _)| *b).collect();
+    let outer_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_outer").map(|(b, _)| *b).collect();
+    assert_eq!(inner_blocks.len(), 1, "goto must clean exited inner scope: {calls:?}");
+    assert_eq!(outer_blocks.len(), 1, "outer cleanup runs once at return: {calls:?}");
+    assert_ne!(inner_blocks[0], outer_blocks[0]);
+    let out_block = f.blocks.iter().find(|b| b.id == outer_blocks[0]).unwrap();
+    assert!(matches!(out_block.term, Terminator::Ret(_)));
+    assert!(calls_in_block(&calls, inner_blocks[0]).iter().all(|n| n == "d_inner"));
+    let inner_blk = f.blocks.iter().find(|b| b.id == inner_blocks[0]).unwrap();
+    assert!(matches!(inner_blk.term, Terminator::Br(_)), "goto block must branch to label: {:?}", inner_blk.term);
+
+    let f = cleanup_function(&m, "same_scope");
+    let calls = direct_call_names(f);
+    assert_eq!(
+        calls.iter().filter(|(_, n)| n == "d_outer").count(),
+        1,
+        "same-scope goto must not clean early: {calls:?}"
+    );
+    let ret = f.blocks.iter().find(|b| matches!(b.term, Terminator::Ret(_))).unwrap();
+    assert!(calls_in_block(&calls, ret.id).iter().any(|n| n == "d_outer"));
+}
+
+#[test]
+fn cleanup_inline_early_return_keeps_caller_and_inlinee_scopes_separate() {
+    let m = lower_src_pruned(
+        "extern void d_caller(void *);\n\
+         extern void d_inline(void *);\n\
+         static inline void helper(int x) {\n\
+           int h __attribute__((cleanup(d_inline))) = 1;\n\
+           if (x) return;\n\
+         }\n\
+         int inlined(int x) {\n\
+           int c __attribute__((cleanup(d_caller))) = 2;\n\
+           {\n\
+             helper(x);\n\
+           }\n\
+           return 0;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "inlined");
+    let calls = direct_call_names(f);
+    assert!(!calls.iter().any(|(_, n)| n == "helper"), "helper should be inlined: {calls:?}");
+    let inline_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_inline").map(|(b, _)| *b).collect();
+    let caller_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_caller").map(|(b, _)| *b).collect();
+    assert_eq!(inline_blocks.len(), 2, "inlinee cleanup on early return and fallthrough: {calls:?}");
+    assert_eq!(caller_blocks.len(), 1, "caller cleanup once at return: {calls:?}");
+    assert_ne!(inline_blocks[0], inline_blocks[1]);
+    for b in &inline_blocks {
+        assert!(
+            !calls_in_block(&calls, *b).iter().any(|n| n == "d_caller"),
+            "inline early return must not run caller cleanup: {calls:?}"
+        );
+    }
+    let ret = f.blocks.iter().find(|b| b.id == caller_blocks[0]).unwrap();
+    assert!(matches!(ret.term, Terminator::Ret(_)));
+    assert!(!calls_in_block(&calls, ret.id).iter().any(|n| n == "d_inline"));
+}
+
+#[test]
+fn cleanup_scoped_guard_break_and_inlined_return_runs_guard_once() {
+    let m = lower_src_pruned(
+        "extern void d_guard(void *);\n\
+         static inline void stat_helper(int x) {\n\
+           if (!x) return;\n\
+         }\n\
+         int scoped_break(int x) {\n\
+           int success = 0;\n\
+           for (int *g __attribute__((cleanup(d_guard))) = 0; g && !success; ) {\n\
+             if (!x) break;\n\
+             success = 1;\n\
+           }\n\
+           stat_helper(success);\n\
+           return success;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "scoped_break");
+    let calls = direct_call_names(f);
+    let guard_blocks: Vec<BlockId> = calls.iter().filter(|(_, n)| n == "d_guard").map(|(b, _)| *b).collect();
+    assert_eq!(guard_blocks.len(), 1, "guard destructor must run exactly once: {calls:?}");
+    let gb = f.blocks.iter().find(|b| b.id == guard_blocks[0]).unwrap();
+    assert!(
+        matches!(gb.term, Terminator::CondBr { .. }),
+        "guard cleanup must run before the inlined early-return branch: {:?}",
+        gb.term
+    );
+    let ret = f.blocks.iter().find(|b| matches!(b.term, Terminator::Ret(_))).unwrap();
+    assert!(
+        !calls_in_block(&calls, ret.id).iter().any(|n| n == "d_guard"),
+        "guard cleanup must not leak to return: {calls:?}"
+    );
+}
+
+#[test]
+fn cleanup_runs_at_statement_expression_scope_exit() {
+    let m = lower_src_pruned(
+        "extern void d_se(void *);\n\
+         int f(void) {\n\
+           int x = ({ int y __attribute__((cleanup(d_se))) = 1; y; });\n\
+           return x;\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "f");
+    let calls = direct_call_names(f);
+    assert_eq!(
+        calls.iter().filter(|(_, n)| n == "d_se").count(),
+        1,
+        "statement-expression cleanup should run once: {calls:?}"
+    );
+    let ret = f.blocks.iter().find(|b| matches!(b.term, Terminator::Ret(_))).unwrap();
+    assert!(calls_in_block(&calls, ret.id).iter().any(|n| n == "d_se"));
+}

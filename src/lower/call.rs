@@ -72,6 +72,7 @@ impl<'a> Lowerer<'a> {
             let b = self.new_block(Some(name.clone()));
             self.labels.insert(name.clone(), b);
         }
+        let mut saved_label_depths: Vec<(String, Option<usize>)> = Vec::new();
         let saved_goto_len = self.goto_labels.len();
         {
             let mut gn: Vec<String> = Vec::new();
@@ -85,6 +86,14 @@ impl<'a> Lowerer<'a> {
         let saved_scope_floor = self.scope_floor;
         self.scopes.push(HashMap::new()); self.nested_scopes.push(HashMap::new());
         self.scope_floor = self.scopes.len() - 1;
+        let mut inline_label_depths: HashMap<String, usize> = HashMap::new();
+        for s in &body {
+            collect_label_depths_stmt(s, self.scopes.len(), &mut inline_label_depths);
+        }
+        for (name, depth) in inline_label_depths {
+            let old = self.label_depths.insert(name.clone(), depth);
+            saved_label_depths.push((name, old));
+        }
         for (i, pty_raw) in param_tys.iter().enumerate() {
             let pty = adjust_param_ty(pty_raw);
             let addr = self.alloca_temp(&pty, span);
@@ -107,7 +116,7 @@ impl<'a> Lowerer<'a> {
         for s in &body {
             self.lower_stmt(s);
         }
-        self.run_cleanups_to(base_depth, span);
+        self.leave_cleanup_scope(base_depth, span);
         self.inline_active.pop();
         self.inline_ctxs.pop();
         // Terminate the inlinee's fallthrough block (e.g. an if-merge with
@@ -121,6 +130,12 @@ impl<'a> Lowerer<'a> {
             match old {
                 Some(b) => { self.labels.insert(name, b); }
                 None => { self.labels.remove(&name); }
+            }
+        }
+        for (name, old) in saved_label_depths {
+            match old {
+                Some(d) => { self.label_depths.insert(name, d); }
+                None => { self.label_depths.remove(&name); }
             }
         }
         self.goto_labels.truncate(saved_goto_len);

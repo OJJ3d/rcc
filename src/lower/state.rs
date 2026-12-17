@@ -89,6 +89,7 @@ impl<'a> Lowerer<'a> {
             vla_size_cache: HashMap::new(),
             switch_stack: Vec::new(),
             labels: HashMap::new(),
+            label_depths: HashMap::new(),
             goto_labels: Vec::new(),
             cur_ret: Type::void(),
             cur_fn_name: String::new(),
@@ -125,16 +126,44 @@ impl<'a> Lowerer<'a> {
 
     // ---------- symbol / env ----------
 
-    /// Run `__attribute__((cleanup(f)))` handlers registered at depths
-    /// greater than `target_depth`, innermost first.
+    /// Emit `__attribute__((cleanup(f)))` handlers registered at depths
+    /// greater than `target_depth`, innermost first, without removing them.
+    /// The entries stay available for sibling/fallthrough paths until the
+    /// scope is lexically left via `leave_cleanup_scope`.
     pub(super) fn run_cleanups_to(&mut self, target_depth: usize, span: Span) {
-        while let Some((depth, addr, ty, func)) = self.cleanups.last().cloned() {
-            if depth <= target_depth { break; }
-            self.cleanups.pop();
-            let fty = Type::ptr(Type::func(Type::void(), vec![Type::ptr(ty.clone())], false));
+        if self.dead() {
+            return;
+        }
+        let pending: Vec<(usize, ValueId, Type, String)> = self
+            .cleanups
+            .iter()
+            .rev()
+            .take_while(|entry| entry.0 > target_depth)
+            .cloned()
+            .collect();
+        for (_, addr, ty, func) in pending {
+            let fty = Type::ptr(Type::func(Type::void(), vec![Type::ptr(ty)], false));
             let callee = self.const_global(&func, 0, fty, span);
             self.emit(InstrKind::Call { callee, args: vec![addr], sizes: vec![None], tail: false, chain: None }, Type::void(), span);
         }
+    }
+
+    /// Remove cleanup entries for scopes deeper than `target_depth` after
+    /// control has lexically left those scopes.
+    pub(super) fn truncate_cleanups_to(&mut self, target_depth: usize) {
+        while let Some(depth) = self.cleanups.last().map(|entry| entry.0) {
+            if depth <= target_depth {
+                break;
+            }
+            self.cleanups.pop();
+        }
+    }
+
+    /// Emit cleanups on the current fallthrough path for scopes deeper than
+    /// `target_depth`, then drop those entries as the scope is left.
+    pub(super) fn leave_cleanup_scope(&mut self, target_depth: usize, span: Span) {
+        self.run_cleanups_to(target_depth, span);
+        self.truncate_cleanups_to(target_depth);
     }
 
     pub(super) fn lookup_var(&self, name: &str) -> Option<VarInfo> {
