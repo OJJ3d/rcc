@@ -131,12 +131,15 @@ impl<'a> FnGen<'a> {
         // Emitting them after the entry label rather than before it lets the
         // straight-line optimizer drop dead address materializations.
         let pw = self.ptr_sz as u8;
-        let static_allocas: Vec<(u32, i64)> = self
+        let mut static_allocas: Vec<(u32, i64)> = self
             .alloca_storage
             .iter()
             .filter(|(k, _)| self.instr_pos.get(*k).map(|&(bi, _)| bi != 0).unwrap_or(true))
             .map(|(k, v)| (*k, *v))
             .collect();
+        // HashMap iteration order is randomized per process; sort so -O0
+        // objects are reproducible and don't vary with the hash seed.
+        static_allocas.sort_by_key(|&(bid, _)| bid);
         for (bid, disp) in static_allocas {
             self.emit("lea", pw, vec![mem_rbp(disp), Operand::Reg(Reg::RAX)]);
             self.store_val(ValueId(bid), Reg::RAX, pw);
