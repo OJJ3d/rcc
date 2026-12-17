@@ -513,6 +513,10 @@ struct Lowerer<'a> {
     builder: Option<crate::ir::IrBuilder>,
     force_dead: bool,
     scopes: Vec<HashMap<String, VarInfo>>,
+    /// Lowest scope index visible to identifier lookup. Raised while lowering
+    /// an inlined function body so its identifiers cannot resolve to caller
+    /// locals that shadow file-scope functions.
+    scope_floor: usize,
     break_stack: Vec<(BlockId, usize)>,
     continue_stack: Vec<(BlockId, usize)>,
     /// VLA rsp snapshot slots (index 0 = function base when present).

@@ -82,7 +82,9 @@ impl<'a> Lowerer<'a> {
                 if !self.goto_labels.contains(&n) { self.goto_labels.push(n); }
             }
         }
+        let saved_scope_floor = self.scope_floor;
         self.scopes.push(HashMap::new()); self.nested_scopes.push(HashMap::new());
+        self.scope_floor = self.scopes.len() - 1;
         for (i, pty_raw) in param_tys.iter().enumerate() {
             let pty = adjust_param_ty(pty_raw);
             let addr = self.alloca_temp(&pty, span);
@@ -114,6 +116,7 @@ impl<'a> Lowerer<'a> {
         self.cur_ret = saved_ret;
         self.cur_last_param = saved_last;
         self.scopes.pop(); self.nested_scopes.pop();
+        self.scope_floor = saved_scope_floor;
         for (name, old) in saved_labels {
             match old {
                 Some(b) => { self.labels.insert(name, b); }

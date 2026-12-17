@@ -14,6 +14,7 @@ impl<'a> Lowerer<'a> {
         self.force_dead = false;
         self.scopes = vec![HashMap::new()];
         self.nested_scopes = vec![HashMap::new()];
+        self.scope_floor = 0;
         self.break_stack.clear();
         self.continue_stack.clear();
         self.vla_snaps.clear();
@@ -126,6 +127,7 @@ impl<'a> Lowerer<'a> {
         self.cur_chain = saved_chain;
         self.scopes.clear();
         self.nested_scopes.clear();
+        self.scope_floor = 0;
         // error/warning attribute diagnostics are reported by the driver
         // after optimization (calls the optimizer proves dead, e.g. kernel
         // FIELD_PREP bad-mask guards, must not diagnose).

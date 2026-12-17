@@ -81,6 +81,7 @@ impl<'a> Lowerer<'a> {
             builder: None,
             force_dead: false,
             scopes: Vec::new(),
+            scope_floor: 0,
             break_stack: Vec::new(),
             continue_stack: Vec::new(),
             vla_snaps: Vec::new(),
@@ -137,7 +138,7 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn lookup_var(&self, name: &str) -> Option<VarInfo> {
-        for scope in self.scopes.iter().rev() {
+        for scope in self.scopes[self.scope_floor..].iter().rev() {
             if let Some(v) = scope.get(name) {
                 return Some(v.clone());
             }
@@ -146,7 +147,7 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn lookup_nested(&self, name: &str) -> Option<NestedInfo> {
-        for scope in self.nested_scopes.iter().rev() {
+        for scope in self.nested_scopes[self.scope_floor..].iter().rev() {
             if let Some(v) = scope.get(name) {
                 return Some(v.clone());
             }
@@ -178,7 +179,7 @@ impl<'a> Lowerer<'a> {
     /// Enclosing automatics visible right now (innermost binding wins).
     pub(super) fn visible_automatics(&self) -> HashMap<String, Type> {
         let mut out: HashMap<String, Type> = HashMap::new();
-        for scope in self.scopes.iter().rev() {
+        for scope in self.scopes[self.scope_floor..].iter().rev() {
             for (n, v) in scope {
                 if matches!(v.kind, VarKind::Local(_) | VarKind::Capture(_)) && !out.contains_key(n) {
                     out.insert(n.clone(), v.ty.clone());
