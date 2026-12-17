@@ -265,6 +265,90 @@ fn statement_expression_and_generic_parse() {
 }
 
 #[test]
+fn unnamed_bitfield_width_expression_matches_build_bug_on_zero() {
+    let tu = parse_src(
+        "#define BUILD_BUG_ON_ZERO(e) ((int)(sizeof(struct { int:(-!!(e)); })))\n\
+         int a = BUILD_BUG_ON_ZERO(0);\n\
+         int b = BUILD_BUG_ON_ZERO(1 == 0);\n\
+         int c = (int)sizeof(struct { int:(-!!(0)); });\n\
+         int d = _Alignof(struct { int:(-!!(0)); });\n",
+    )
+    .unwrap();
+    let model = DataModel::x86_64();
+    for (name, expected) in [("a", 0), ("b", 0), ("c", 0), ("d", 1)] {
+        let decl = var(&tu, name);
+        let expr = match decl.init.as_ref().unwrap() {
+            Initializer::Expr(e) => e,
+            other => panic!("expected scalar initializer for {}, got {:?}", name, other),
+        };
+        let val = const_eval_int(expr, &|_| None, &|_| None, &tu.structs, &model)
+            .unwrap_or_else(|| panic!("{} is not constant", name));
+        assert_eq!(val, expected, "unexpected value for {}", name);
+    }
+
+    // GCC rejects a negative width (the BUILD_BUG_ON_ZERO trigger) and the
+    // parser must surface that error instead of falling back to a bogus
+    // "unexpected keyword 'struct'" parse error.
+    let err = parse_src("int bad = (int)sizeof(struct { int:(-!!(1)); });").unwrap_err();
+    assert!(err.contains("negative"), "unexpected error: {}", err);
+    assert!(!err.contains("unexpected keyword"), "masked parse error: {}", err);
+
+    assert!(parse_src("struct S { int a:0; };").is_err());
+    assert!(parse_src("struct S { int : 33; };").is_err());
+    assert!(parse_src("struct S { float a:1; };").is_err());
+    assert!(parse_src("struct S { int : (-!!(1)); };").is_err());
+}
+
+#[test]
+fn is_constexpr_folds_like_gcc_in_build_bug_idiom() {
+    let defs = "#define BUILD_BUG_ON_ZERO(e) ((int)(sizeof(struct { int:(-!!(e)); })))\n\
+                #define __is_constexpr(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))\n\
+                #define CHECK(h, l) BUILD_BUG_ON_ZERO(__builtin_choose_expr(__is_constexpr((l) > (h)), (l) > (h), 0))\n";
+    let tu = parse_src(&format!("{}int ok = CHECK(7, 0);\n", defs)).unwrap();
+    let decl = var(&tu, "ok");
+    let expr = match decl.init.as_ref().unwrap() {
+        Initializer::Expr(e) => e,
+        other => panic!("expected scalar initializer, got {:?}", other),
+    };
+    let model = DataModel::x86_64();
+    assert_eq!(const_eval_int(expr, &|_| None, &|_| None, &tu.structs, &model), Some(0));
+    let bad = parse_src(&format!("{}int bad = CHECK(0, 7);\n", defs)).unwrap_err();
+    assert!(bad.contains("negative"), "unexpected error: {}", bad);
+}
+
+fn parse_src_arch(src: &str, arch: Arch, model: DataModel) -> Result<TranslationUnit, String> {
+    let mut map = SourceMap::new();
+    let pres = preprocess_stdin(src, &mut map, &PreprocOpts::default())?;
+    parse(pres.tokens, &map, &model, ParseOpts { freestanding: false, arch })
+}
+
+#[test]
+fn unnamed_bitfield_layout_matches_target_abi() {
+    let src = "struct B { int:4; };\n\
+               struct C { char a; int:0; char b; };\n\
+               struct F { char a; int:4; char b; };\n\
+               union U { int:4; };\n";
+    let find = |tu: &TranslationUnit, name: &str| {
+        tu.structs
+            .structs
+            .iter()
+            .find(|s| s.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("missing {}", name))
+            .clone()
+    };
+    let x86 = parse_src_arch(src, Arch::X86_64, DataModel::x86_64()).unwrap();
+    for (name, size, align) in [("B", 1, 1), ("C", 5, 1), ("F", 3, 1), ("U", 1, 1)] {
+        let s = find(&x86, name);
+        assert_eq!((s.size, s.align), (size, align), "x86_64 layout for {}", name);
+    }
+    let a64 = parse_src_arch(src, Arch::Aarch64, DataModel::aarch64()).unwrap();
+    for (name, size, align) in [("B", 4, 4), ("C", 8, 4), ("F", 4, 4), ("U", 4, 4)] {
+        let s = find(&a64, name);
+        assert_eq!((s.size, s.align), (size, align), "aarch64 layout for {}", name);
+    }
+}
+
+#[test]
 fn syntax_errors_are_reported() {
     assert!(parse_src("int f( { return 0; }").is_err());
     assert!(parse_src("struct Broken { int x;").is_err());

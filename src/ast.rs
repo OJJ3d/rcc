@@ -554,6 +554,9 @@ pub fn usual_arith_type(a: &Type, b: &Type, model: &DataModel) -> Type {
 /// Layout members into a struct/union. `members`: (name, type, bitfield width).
 /// Returns (fields, total size, alignment). Anonymous struct/union members are kept as
 /// fields with name None; parser may flatten them (lowering handles both).
+/// `unnamed_bitfields_align` selects the AArch64 AAPCS64 rule where unnamed
+/// bit-fields contribute their declared type's alignment; x86-64/RISC-V SysV
+/// rules leave struct alignment unaffected by unnamed bit-fields.
 pub fn layout_members(
     members: Vec<(Option<String>, Type, Option<u32>)>,
     packed: bool,
@@ -561,6 +564,7 @@ pub fn layout_members(
     sso_reversed: bool,
     model: &DataModel,
     structs: &StructTable,
+    unnamed_bitfields_align: bool,
 ) -> (Vec<Field>, usize, usize) {
     let natural_align = |t: &Type| -> usize {
         if packed { 1 } else { align_of(t, model, structs) }
@@ -590,8 +594,15 @@ pub fn layout_members(
     for (name, ty, bf_width) in members {
         let m_align = natural_align(&ty);
         if let Some(width) = bf_width {
+            let unnamed = name.is_none();
             if is_union {
                 let csize = size_of(&ty, model, structs).unwrap_or(4);
+                if unnamed && width == 0 {
+                    if unnamed_bitfields_align {
+                        max_align = max_align.max(align_of(&ty, model, structs));
+                    }
+                    continue;
+                }
                 let bf_off = if sso_reversed && width > 0 { (csize * 8 - width as usize) as u32 } else { 0 };
                 let f = Field {
                     name,
@@ -600,19 +611,30 @@ pub fn layout_members(
                     bitfield: Some(Bitfield { width, container_offset: 0, container_size: csize, bit_offset: bf_off, container_ty: ty.clone(), sso_reversed }),
                 };
                 fields.push(f);
-                union_size = union_size.max(csize as u128);
-                max_align = max_align.max(m_align);
+                if unnamed && !unnamed_bitfields_align {
+                    union_size = union_size.max(((width as u128) + 7) / 8);
+                } else {
+                    union_size = union_size.max(csize as u128);
+                    max_align = max_align.max(m_align);
+                }
                 continue;
             }
             let csize = size_of(&ty, model, structs).unwrap_or(4);
             let tbits = csize * 8;
             if width == 0 {
-                // Zero-width bitfield: pad to the next unit boundary of its type.
-                cursor_bits = align_up128(cursor_bits, if packed { 8 } else { tbits.max(8) as u128 });
+                // Zero-width bitfield: pad to the next unit boundary of its
+                // type (even in packed structs, matching GCC).
+                cursor_bits = align_up128(cursor_bits, tbits.max(8) as u128);
+                if unnamed {
+                    if unnamed_bitfields_align {
+                        max_align = max_align.max(align_of(&ty, model, structs));
+                    }
+                } else {
+                    max_align = max_align.max(m_align);
+                }
                 unit_bits = 0;
                 sso_unit_bits = 0;
                 sso_used = 0;
-                max_align = max_align.max(m_align);
                 continue;
             }
             if sso_reversed {
@@ -635,12 +657,14 @@ pub fn layout_members(
                 });
                 sso_used += width as u128;
                 cursor_bits = sso_unit_start + sso_unit_bits;
-                max_align = max_align.max(m_align);
+                if !(unnamed && !unnamed_bitfields_align) {
+                    max_align = max_align.max(m_align);
+                }
                 continue;
             }
             let _ = unit_bits;
             let tbits128 = tbits as u128;
-            if (cursor_bits % tbits128) + width as u128 > tbits128 {
+            if !(unnamed && packed) && (cursor_bits % tbits128) + width as u128 > tbits128 {
                 cursor_bits = align_up128(cursor_bits, tbits128);
             }
             let abs_bit = cursor_bits;
@@ -653,7 +677,9 @@ pub fn layout_members(
                 bitfield: Some(Bitfield { width, container_offset: (abs_bit / 8) as usize, container_size: cont_size, bit_offset, container_ty: ty, sso_reversed: false }),
             });
             cursor_bits += width as u128;
-            max_align = max_align.max(m_align);
+            if !(unnamed && !unnamed_bitfields_align) {
+                max_align = max_align.max(m_align);
+            }
             continue;
         }
 
@@ -685,6 +711,25 @@ pub fn layout_members(
 }
 
 // ---------- type_of / const_eval (shared by parser and lowering) ----------
+
+fn is_null_pointer_constant(
+    e: &Expr,
+    env: &dyn Fn(&str) -> Option<Type>,
+    enum_const: &dyn Fn(&str) -> Option<i128>,
+    structs: &StructTable,
+    model: &DataModel,
+) -> bool {
+    let t = type_of(e, env, enum_const, structs, model);
+    if t.is_pointer() {
+        // C 6.3.2.3p3: only an integer constant expression 0 cast to void *.
+        if !matches!(&t.kind, TypeKind::Pointer(p) if p.is_void()) {
+            return false;
+        }
+    } else if !t.is_integer() {
+        return false;
+    }
+    const_eval_int(e, env, enum_const, structs, model) == Some(0)
+}
 
 pub fn type_of(
     e: &Expr,
@@ -841,7 +886,18 @@ pub fn type_of(
             // pointer/null-pointer and arithmetic type rules are applied.
             let tt = type_of(then_e, env, enum_const, structs, model).decay();
             let et = type_of(else_e, env, enum_const, structs, model).decay();
-            if tt.is_pointer() && et.is_pointer() { return tt; }
+            if tt.is_pointer() && et.is_pointer() {
+                // A null pointer constant yields the other operand's pointer
+                // type (kernel __is_constexpr relies on this distinction).
+                let then_null = is_null_pointer_constant(then_e, env, enum_const, structs, model);
+                let else_null = is_null_pointer_constant(else_e, env, enum_const, structs, model);
+                if then_null && !else_null { return et; }
+                if else_null && !then_null { return tt; }
+                let tt_void = matches!(&tt.kind, TypeKind::Pointer(p) if p.is_void());
+                let et_void = matches!(&et.kind, TypeKind::Pointer(p) if p.is_void());
+                if tt_void || et_void { return Type::ptr(Type::void()); }
+                return tt;
+            }
             if tt.is_pointer() && et.is_integer() { return tt; }
             if et.is_pointer() && tt.is_integer() { return et; }
             if tt.is_void() || et.is_void() { return Type::void(); }

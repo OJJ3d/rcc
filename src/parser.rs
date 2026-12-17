@@ -486,7 +486,15 @@ impl<'a> Parser<'a> {
         id
     }
     fn complete_struct(&mut self, id: u32, name: Option<String>, members: Vec<(Option<String>, Type, Option<u32>)>, packed: bool, is_union: bool, sso_reversed: bool) {
-        let (fields, size, align) = layout_members(members, packed, is_union, sso_reversed, self.model, &self.structs);
+        let (fields, size, align) = layout_members(
+            members,
+            packed,
+            is_union,
+            sso_reversed,
+            self.model,
+            &self.structs,
+            self.opts.arch == crate::target::Arch::Aarch64,
+        );
         if let Some(info) = self.structs.structs.get_mut(id as usize) {
             if info.name.is_none() { info.name = name; }
             info.fields = fields; info.size = size; info.align = align;
@@ -930,11 +938,36 @@ impl<'a> Parser<'a> {
                     let e = self.parse_conditional()?;
                     let v = self.const_eval(&e).ok_or_else(|| self.err("bitfield width must be constant"))?;
                     if v < 0 { return Err(self.err("bitfield width is negative")); }
+                    if declared.name.is_some() && v == 0 {
+                        return Err(self.err("zero width for bit-field"));
+                    }
                     width = Some(v as u32);
                     let more = self.parse_attrs()?;
                     declared.attrs.extend(more);
                 }
                 let ty = self.build_type(&ds, &declared);
+                if let Some(w) = width {
+                    let tbits = match &ty.kind {
+                        TypeKind::Int { bits, .. } => Some(*bits),
+                        TypeKind::Bool => Some(8),
+                        TypeKind::Enum(id) => self
+                            .structs
+                            .enums
+                            .get(*id as usize)
+                            .map(|e| match &e.underlying.kind {
+                                TypeKind::Int { bits, .. } => *bits,
+                                _ => 32,
+                            })
+                            .or(Some(32)),
+                        _ => None,
+                    };
+                    let Some(tbits) = tbits else {
+                        return Err(self.err("bit-field has invalid type"));
+                    };
+                    if w > tbits {
+                        return Err(self.err("width of bit-field exceeds its type"));
+                    }
+                }
                 members.push((declared.name.clone(), ty, width));
                 if self.eat_punct(",") { continue; }
                 break;
@@ -2367,20 +2400,18 @@ impl<'a> Parser<'a> {
         if self.eat_punct("~") { let e = self.parse_unary()?; return Ok(Expr::new(ExprKind::Unary { op: UnOp::BitNot, expr: Box::new(e) }, span)); }
         if self.is_ident("sizeof") {
             self.bump();
-            if self.is_punct("(") {
-                if let Some(ty) = self.try_parse_paren_type() {
-                    return Ok(Expr::new(ExprKind::SizeofType(ty), span));
-                }
+            if self.is_punct("(") && self.can_start_type_at(self.pos + 1) {
+                let ty = self.parse_paren_type_name()?;
+                return Ok(Expr::new(ExprKind::SizeofType(ty), span));
             }
             let e = self.parse_unary()?;
             return Ok(Expr::new(ExprKind::SizeofExpr(Box::new(e)), span));
         }
         if matches!(self.cur_ident().as_deref(), Some("_Alignof") | Some("__alignof__") | Some("__alignof") | Some("alignof")) {
             self.bump();
-            if self.is_punct("(") {
-                if let Some(ty) = self.try_parse_paren_type() {
-                    return Ok(Expr::new(ExprKind::AlignofType(ty), span));
-                }
+            if self.is_punct("(") && self.can_start_type_at(self.pos + 1) {
+                let ty = self.parse_paren_type_name()?;
+                return Ok(Expr::new(ExprKind::AlignofType(ty), span));
             }
             let e = self.parse_unary()?;
             return Ok(Expr::new(ExprKind::AlignofExpr(Box::new(e)), span));
