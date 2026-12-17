@@ -1132,7 +1132,12 @@ pub fn const_eval_int(
                 const_eval_int(else_e, env, enum_const, structs, model)
             }
         }
-        ExprKind::Comma { rhs, .. } => const_eval_int(rhs, env, enum_const, structs, model),
+        ExprKind::Comma { lhs, rhs } => {
+            // Both operands are evaluated; only fold when the left side has
+            // no side effects (so lowering cannot drop an assignment/call).
+            const_eval_int(lhs, env, enum_const, structs, model)?;
+            const_eval_int(rhs, env, enum_const, structs, model)
+        }
         ExprKind::SizeofType(t) => size_of(t, model, structs).map(|s| s as i128),
         ExprKind::SizeofExpr(inner) => {
             let t = type_of(inner, env, enum_const, structs, model);
@@ -1249,7 +1254,12 @@ pub fn const_eval_float(
                 const_eval_float(else_e, env, enum_const, structs, model)
             }
         }
-        ExprKind::Comma { rhs, .. } => const_eval_float(rhs, env, enum_const, structs, model),
+        ExprKind::Comma { lhs, rhs } => {
+            // Both operands are evaluated; only fold when the left side has
+            // no side effects (so lowering cannot drop an assignment/call).
+            const_eval_int(lhs, env, enum_const, structs, model)?;
+            const_eval_float(rhs, env, enum_const, structs, model)
+        }
         _ => {
             let _ = (env, enum_const, structs, model);
             None
