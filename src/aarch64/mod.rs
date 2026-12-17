@@ -1,13 +1,14 @@
-//! AArch64 backend (developer entry point).
+//! AArch64 backend.
 //!
 //! Contract consumed by `backend.rs` and the driver:
 //! - `compile_module(ir, tgt, structs, model, opts) -> Result<Program, String>`
 //! - `Program::emit_text(&self) -> String` (`-S` GNU assembly text)
 //! - `Program::assemble_object(&self, tgt, debug, comp_dir, cu_name, file_names) -> Result<Vec<u8>, String>`
-//!   (ELF64 object bytes for `-c`; may ignore DWARF debug info initially)
+//!   (ELF64 object bytes for `-c`; debug info not emitted yet)
 //! - `assemble_text(text, display) -> Result<Vec<u8>, String>` (`.s`/`.S` input)
 
 pub mod asm;
+pub mod codegen;
 pub mod encode;
 
 use crate::ast::{DataModel, StructTable};
@@ -15,32 +16,36 @@ use crate::codegen::CodeGenOpts;
 use crate::ir::IrModule;
 use crate::target::TargetInfo;
 
-pub struct Program;
+pub struct Program {
+    pub text: String,
+}
 
 pub fn compile_module(
-    _ir: &IrModule,
-    _tgt: &TargetInfo,
-    _structs: &StructTable,
-    _model: &DataModel,
-    _opts: &CodeGenOpts,
+    ir: &IrModule,
+    tgt: &TargetInfo,
+    structs: &StructTable,
+    model: &DataModel,
+    opts: &CodeGenOpts,
 ) -> Result<Program, String> {
-    Err("rcc: error: aarch64 backend not implemented yet".to_string())
+    let text = codegen::compile(ir, tgt, structs, model, opts)?;
+    Ok(Program { text })
 }
 
 impl Program {
     pub fn emit_text(&self) -> String {
-        String::new()
+        self.text.clone()
     }
 
     pub fn assemble_object(
         &self,
         _tgt: &TargetInfo,
-        _debug: bool,
-        _comp_dir: &str,
-        _cu_name: &str,
+        debug: bool,
+        comp_dir: &str,
+        cu_name: &str,
         _file_names: &[String],
     ) -> Result<Vec<u8>, String> {
-        Err("rcc: error: aarch64 backend not implemented yet".to_string())
+        let _ = (debug, comp_dir);
+        asm::assemble_text(&self.text, cu_name)
     }
 }
 

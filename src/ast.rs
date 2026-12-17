@@ -24,7 +24,8 @@ impl DataModel {
         Self { ptr_size: 4, long_size: 4, int_size: 4, short_size: 2, char_signed: true, wchar_size: 4, long_double_size: 12, long_double_align: 4 }
     }
     pub fn aarch64() -> Self {
-        Self { ptr_size: 8, long_size: 8, int_size: 4, short_size: 2, char_signed: true, wchar_size: 4, long_double_size: 16, long_double_align: 16 }
+        // AAPCS64 / aarch64-linux-gnu defaults `char` to unsigned.
+        Self { ptr_size: 8, long_size: 8, int_size: 4, short_size: 2, char_signed: false, wchar_size: 4, long_double_size: 16, long_double_align: 16 }
     }
     pub fn riscv64() -> Self {
         Self { ptr_size: 8, long_size: 8, int_size: 4, short_size: 2, char_signed: true, wchar_size: 4, long_double_size: 16, long_double_align: 16 }

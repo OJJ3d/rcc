@@ -6,10 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{ArrayLen, BinOp, CastKind, DataModel, StructTable, Type, TypeKind, UnOp};
+use crate::ast::{ArrayLen, BinOp, DataModel, StructTable, Type, TypeKind, UnOp};
 use crate::codegen::CodeGenOpts;
 use crate::ir::{
-    AtomicOrder, AtomicRmwOp, Block, BlockId, Instr, InstrKind, IrConst, IrFunction, IrGlobal,
+    AtomicOrder, AtomicRmwOp, Block, CastKind, Instr, InstrKind, IrConst, IrFunction, IrGlobal,
     IrModule, Terminator, ValueId,
 };
 use crate::target::TargetInfo;
@@ -229,6 +229,10 @@ enum Loc {
     Gp(usize, usize),
     Fp(usize, usize),
     Stack(usize, usize),
+    /// Composite larger than 16 bytes (non-HFA): passed by reference in a GP reg.
+    RefGp(usize),
+    /// Composite larger than 16 bytes passed by reference via a stack slot.
+    RefStack(usize),
     None,
 }
 
@@ -282,11 +286,17 @@ fn classify_args(p_tys: &[Type], structs: &StructTable, model: &DataModel) -> (V
                     st.nsaa = off + sz8;
                 }
             } else {
-                let al = type_align(ty, model, structs).max(8);
-                let off = ahead(st.nsaa, al);
-                let sz8 = ((sz + 7) / 8) * 8;
-                locs.push(Loc::Stack(off, sz8));
-                st.nsaa = off + sz8;
+                // AAPCS64: composites larger than 16 bytes (non-HFA) are
+                // replaced by a pointer to a caller-allocated copy and passed
+                // like a pointer (GP register, or stack slot when NGRN is full).
+                if st.ngrn < 8 {
+                    locs.push(Loc::RefGp(st.ngrn));
+                    st.ngrn += 1;
+                } else {
+                    let off = ahead(st.nsaa, 8);
+                    locs.push(Loc::RefStack(off));
+                    st.nsaa = off + 8;
+                }
             }
         } else if ty.is_float() {
             if st.nsrn < 8 {
@@ -365,6 +375,7 @@ struct FnGen<'a> {
 
     value_disp: HashMap<u32, i64>,
     alloca_disp: HashMap<u32, i64>,
+    ref_arg_temp: HashMap<(u32, usize), i64>,
     hidden_disp: Option<i64>,
     va_save_disp: Option<i64>,
     phi_stage: HashMap<u32, (i64, u64)>,
@@ -416,6 +427,7 @@ impl<'a> FnGen<'a> {
             defs,
             value_disp: HashMap::new(),
             alloca_disp: HashMap::new(),
+            ref_arg_temp: HashMap::new(),
             hidden_disp: None,
             va_save_disp: None,
             phi_stage: HashMap::new(),
@@ -502,6 +514,34 @@ impl<'a> FnGen<'a> {
                     let d = self.alloc_obj(&mut cursor, sz, al);
                     self.alloca_disp.insert(ins.id.0, d);
                 }
+            }
+        }
+        // Caller-side temporaries for composites passed by reference (>16B).
+        {
+            let func = self.func;
+            let mut temps: Vec<(u32, usize, u64, u64)> = Vec::new();
+            for b in &func.blocks {
+                for ins in &b.instrs {
+                    if let InstrKind::Call { args, sizes, .. } = &ins.kind {
+                        for (ai, a) in args.iter().enumerate() {
+                            if sizes.get(ai).map(|s| s.is_some()).unwrap_or(false) {
+                                continue;
+                            }
+                            let Some(ty) = self.val_ty.get(&a.0).cloned() else { continue };
+                            if is_agg(&ty) && hfa_info(&ty, ctx.structs, ctx.model).is_none() {
+                                let sz = type_size(&ty, ctx.model, ctx.structs);
+                                if sz > 16 {
+                                    let al = (type_align(&ty, ctx.model, ctx.structs) as u64).min(16).max(8);
+                                    temps.push((ins.id.0, ai, round_up(sz as u64, 8), al));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (cid, ai, sz, al) in temps {
+                let d = self.alloc_obj(&mut cursor, sz, al);
+                self.ref_arg_temp.insert((cid, ai), d);
             }
         }
         // Hidden sret pointer slot.
@@ -917,6 +957,7 @@ impl<'a> FnGen<'a> {
             } else if !self.func.is_static {
                 self.out.push_str(&format!(".globl {}\n", self.func.name));
             }
+            self.out.push_str(&format!(".type {}, %function\n", self.func.name));
             self.out.push_str(&format!(".set {}, {}\n", self.func.name, target));
             return Ok(self.out);
         }
@@ -970,6 +1011,25 @@ impl<'a> FnGen<'a> {
         }
         // Copy named params from ABI locations into their slots.
         self.emit_param_moves()?;
+        // Initialize static-alloca pointer slots up front so a goto that skips
+        // the declaration's Alloca instruction still finds a valid address.
+        {
+            let func = self.func;
+            let mut items: Vec<(u32, i64)> = Vec::new();
+            for b in &func.blocks {
+                for ins in &b.instrs {
+                    if let InstrKind::Alloca { count: None } = &ins.kind {
+                        if let Some(&ad) = self.alloca_disp.get(&ins.id.0) {
+                            items.push((ins.id.0, ad));
+                        }
+                    }
+                }
+            }
+            for (id, ad) in items {
+                self.emit_slot_addr("x9", ad);
+                self.store_raw_x(ValueId(id), "x9")?;
+            }
+        }
 
         // Blocks.
         let func = self.func;
@@ -1112,6 +1172,25 @@ impl<'a> FnGen<'a> {
                         self.emit_load_mem("x16", ty, "x9")?;
                         self.store_raw_x(id, "x9")?;
                     }
+                }
+                Loc::RefGp(r) => {
+                    let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
+                    self.line(&format!("mov x9, x{}", r));
+                    self.emit_slot_addr("x10", disp);
+                    self.emit_memcpy_const("x10", "x9", sz);
+                }
+                Loc::RefStack(off) => {
+                    let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
+                    let src_off = 16 + off as i64;
+                    if src_off <= 4095 {
+                        self.line(&format!("add x16, x29, #{}", src_off));
+                    } else {
+                        self.emit_mov_imm("x16", src_off as u64);
+                        self.line("add x16, x29, x16");
+                    }
+                    self.line("ldr x9, [x16]");
+                    self.emit_slot_addr("x10", disp);
+                    self.emit_memcpy_const("x10", "x9", sz);
                 }
             }
         }
@@ -1312,12 +1391,12 @@ impl<'a> FnGen<'a> {
         match &ins.kind {
             InstrKind::ConstInt(v) => {
                 if let Some(bits) = float_bits_of(&ty) {
-                    let u = *v as u64;
-                    if bits == 32 {
-                        self.emit_mov_imm("x9", (u as f32).to_bits() as u64);
+                    let raw = if bits == 32 {
+                        (*v as f32).to_bits() as u64
                     } else {
-                        self.emit_mov_imm("x9", (u as f64).to_bits());
-                    }
+                        (*v as f64).to_bits()
+                    };
+                    self.emit_mov_imm("x9", raw);
                 } else if let Some((bits, signed)) = int_kind(&ty, self.ctx.structs) {
                     if bits > 64 {
                         // 128-bit constant: store low 64 bits, zero high (M2).
@@ -1408,12 +1487,7 @@ impl<'a> FnGen<'a> {
             InstrKind::Phi { .. } => {}
             InstrKind::Alloca { count } => match count {
                 None => {
-                    let ad = *self
-                        .alloca_disp
-                        .get(&id.0)
-                        .ok_or_else(|| self.err("missing static alloca"))?;
-                    self.emit_slot_addr("x9", ad);
-                    self.store_raw_x(id, "x9")?;
+                    // Address already stored by the prologue initializer.
                 }
                 Some(c) => {
                     let elem = match &ty.kind {
@@ -1629,55 +1703,28 @@ impl<'a> FnGen<'a> {
         self.load_fp_from_slot(b, s17)?;
         match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                // Convert inputs to result precision if needed.
-                let a_reg = if bits != rbits {
-                    if rbits == 64 {
-                        self.line(&format!("fcvt {}, {}", r16, s16));
-                    } else {
-                        self.line(&format!("fcvt {}, {}", r16, s16));
-                    }
+                // Convert inputs to result precision (in place) when needed.
+                let a_final = if bits != rbits {
+                    self.line(&format!("fcvt {}, {}", r16, s16));
                     r16
                 } else {
                     s16
                 };
-                if bits != rbits {
-                    if rbits == 64 {
-                        self.line(&format!("fcvt {}, {}", r16, s16));
-                    } else {
-                        self.line(&format!("fcvt {}, {}", r16, s16));
-                    }
-                }
-                let b_reg = if bits != rbits {
-                    if rbits == 64 {
-                        self.line(&format!("fcvt {}, {}", r16, s17));
-                    } else {
-                        self.line(&format!("fcvt {}, {}", r16, s17));
-                    }
-                    r16
+                // b lives in register 17; convert same register number to target width.
+                let b_dst = if rbits == 64 { "d17" } else { "s17" };
+                let b_final = if bits != rbits {
+                    self.line(&format!("fcvt {}, {}", b_dst, s17));
+                    b_dst
                 } else {
                     s17
                 };
-                // Reuse registers carefully: compute into r18.
                 let insn = match op {
                     BinOp::Add => "fadd",
                     BinOp::Sub => "fsub",
                     BinOp::Mul => "fmul",
                     _ => "fdiv",
                 };
-                // For mismatched precision, both converted values need distinct regs.
-                if bits != rbits {
-                    // a in r16, convert b into r18 via temp
-                    let tmp = if rbits == 64 { "d18" } else { "s18" };
-                    if bits == 64 {
-                        // rbits == 32
-                        self.line(&format!("fcvt {}, {}", tmp, s17));
-                    } else {
-                        self.line(&format!("fcvt {}, {}", tmp, s17));
-                    }
-                    self.line(&format!("{} {}, {}, {}", insn, r18, r16, tmp));
-                } else {
-                    self.line(&format!("{} {}, {}, {}", insn, r18, a_reg, b_reg));
-                }
+                self.line(&format!("{} {}, {}, {}", insn, r18, a_final, b_final));
                 let _ = s18;
                 self.store_fp_to_slot(id, r18, rbits)?;
             }
@@ -1973,6 +2020,20 @@ impl<'a> FnGen<'a> {
         }
         let (locs, st) = classify_args(&arg_tys, self.ctx.structs, self.ctx.model);
         let stack_bytes = round_up(st.nsaa as u64, 16);
+        // Copy by-reference composite arguments (>16B non-HFA) into their
+        // caller-side temporaries before touching the outgoing stack area.
+        for (i, loc) in locs.iter().enumerate() {
+            if matches!(loc, Loc::RefGp(_) | Loc::RefStack(_)) {
+                let Some(disp) = self.ref_arg_temp.get(&(id.0, i)).copied() else {
+                    return Err(self.err("missing by-ref argument temp"));
+                };
+                let sz = type_size(&arg_tys[i], self.ctx.model, self.ctx.structs) as u64;
+                let sdisp = self.disp_of(args[i])?;
+                self.emit_slot_addr("x10", sdisp);
+                self.emit_slot_addr("x9", disp);
+                self.emit_memcpy_const("x9", "x10", sz);
+            }
+        }
         if stack_bytes > 0 {
             if stack_bytes <= 4095 {
                 self.line(&format!("sub sp, sp, #{}", stack_bytes));
@@ -1983,31 +2044,55 @@ impl<'a> FnGen<'a> {
         }
         // Fill stack args.
         for (i, loc) in locs.iter().enumerate() {
-            if let Loc::Stack(off, _sz) = loc {
-                let ty = &arg_tys[i];
-                let arg = args[i];
-                if *off == 0 {
-                    self.line("mov x16, sp");
-                } else if *off <= 4095 {
-                    self.line(&format!("add x16, sp, #{}", off));
-                } else {
-                    self.emit_mov_imm("x16", *off as u64);
-                    self.line("add x16, sp, x16");
+            match *loc {
+                Loc::Stack(off, _sz) => {
+                    let ty = &arg_tys[i];
+                    let arg = args[i];
+                    if off == 0 {
+                        self.line("mov x16, sp");
+                    } else if off <= 4095 {
+                        self.line(&format!("add x16, sp, #{}", off));
+                    } else {
+                        self.emit_mov_imm("x16", off as u64);
+                        self.line("add x16, sp, x16");
+                    }
+                    if is_agg(ty) {
+                        let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
+                        let sdisp = self.disp_of(arg)?;
+                        self.emit_slot_addr("x10", sdisp);
+                        self.emit_memcpy_const("x16", "x10", sz);
+                    } else {
+                        self.load_raw_x(arg, "x9")?;
+                        self.emit_store_mem("x16", ty, "x9")?;
+                    }
                 }
-                if is_agg(ty) {
-                    let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
-                    let sdisp = self.disp_of(arg)?;
-                    self.emit_slot_addr("x10", sdisp);
-                    self.emit_memcpy_const("x16", "x10", sz);
-                } else {
-                    self.load_raw_x(arg, "x9")?;
-                    self.emit_store_mem("x16", ty, "x9")?;
+                Loc::RefStack(off) => {
+                    let Some(disp) = self.ref_arg_temp.get(&(id.0, i)).copied() else {
+                        return Err(self.err("missing by-ref argument temp"));
+                    };
+                    if off == 0 {
+                        self.line("mov x16, sp");
+                    } else if off <= 4095 {
+                        self.line(&format!("add x16, sp, #{}", off));
+                    } else {
+                        self.emit_mov_imm("x16", off as u64);
+                        self.line("add x16, sp, x16");
+                    }
+                    self.emit_slot_addr("x9", disp);
+                    self.line("str x9, [x16]");
                 }
+                _ => {}
             }
         }
         // Load register args.
         for (i, loc) in locs.iter().enumerate() {
             match *loc {
+                Loc::RefGp(r) => {
+                    let Some(disp) = self.ref_arg_temp.get(&(id.0, i)).copied() else {
+                        return Err(self.err("missing by-ref argument temp"));
+                    };
+                    self.emit_slot_addr(&format!("x{}", r), disp);
+                }
                 Loc::Gp(r, cnt) => {
                     let ty = &arg_tys[i];
                     let arg = args[i];
@@ -2084,7 +2169,7 @@ impl<'a> FnGen<'a> {
             }
         }
         // Store result.
-        let rc = self.ret_class_of(rty);
+        let rc = self.ret_class_of(rty.clone());
         match rc {
             RetClass::Void => {}
             RetClass::Int(bits, signed) => {
@@ -2177,12 +2262,6 @@ impl<'a> FnGen<'a> {
                 self.load_raw_x(arg0.unwrap(), "x9")?;
                 let l_nonzero = self.new_label("ffs");
                 let l_done = self.new_label("ffsdone");
-                if bits == 64 {
-                    self.line("cbz x9, ");
-                }
-                // Use branch to nonzero vs zero.
-                // Re-emit cleanly:
-                self.out.truncate(self.out.rfind("    cbz").unwrap_or(self.out.len()));
                 if bits == 64 {
                     self.line(&format!("cbnz x9, {}", l_nonzero));
                     self.line("movz x9, #0");

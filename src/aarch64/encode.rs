@@ -2343,6 +2343,15 @@ fn enc_ldst_pair(m: &str, kind: LdstKind, ops: &[String]) -> R<Encoded> {
 // Floating-point / SIMD scalar instructions
 // ---------------------------------------------------------------------------
 
+fn encode_const_float_zero(s: &str) -> Option<bool> {
+    if let Some(v) = eval_const(s) {
+        return Some(v == 0);
+    }
+    let t = s.trim().to_ascii_lowercase();
+    let t = t.strip_suffix('f').unwrap_or(&t);
+    t.parse::<f64>().ok().map(|v| v == 0.0)
+}
+
 fn fp_reg(s: &str) -> R<Reg> {
     let r = expect_reg(s)?;
     if !r.is_fp() {
@@ -2460,8 +2469,13 @@ fn enc_fp(m: &str, ops: &[String]) -> R<Encoded> {
             let ebit = if m == "fcmpe" { 0x10u32 } else { 0 };
             let rhs = ops[1].trim();
             if rhs.starts_with('#') {
-                let v = parse_imm(rhs).map_err(|_| "fcmp: bad immediate".to_string())?;
-                if v != 0 {
+                let txt = rhs.trim_start_matches('#').trim();
+                let is_zero = if let Some(v) = encode_const_float_zero(txt) {
+                    v
+                } else {
+                    return Err(format!("{}: bad immediate '{}'", m, rhs));
+                };
+                if !is_zero {
                     return Err(format!("{}: only #0.0 immediate supported", m));
                 }
                 return Ok(Encoded::plain(base | ebit | 8 | ((n as u32) << 5)));
@@ -2950,6 +2964,76 @@ mod tests {
             ("ccmp x0, #3, #4, eq", 0xfa430804),
             ("ccmn x0, x1, #4, eq", 0xba410004),
             ("ccmn x0, #3, #4, eq", 0xba430804),
+        ]);
+    }
+
+    #[test]
+    fn fp_encodings_match_gnu_as() {
+        chk(&[
+            ("fmov s0, s1", 0x1e204020),
+            ("fmov d0, d1", 0x1e604020),
+            ("fmov s0, w1", 0x1e270020),
+            ("fmov w0, s1", 0x1e260020),
+            ("fmov d0, x1", 0x9e670020),
+            ("fmov x0, d1", 0x9e660020),
+            ("fadd s0, s1, s2", 0x1e222820),
+            ("fadd d0, d1, d2", 0x1e622820),
+            ("fsub s0, s1, s2", 0x1e223820),
+            ("fsub d0, d1, d2", 0x1e623820),
+            ("fmul s0, s1, s2", 0x1e220820),
+            ("fmul d0, d1, d2", 0x1e620820),
+            ("fdiv s0, s1, s2", 0x1e221820),
+            ("fdiv d0, d1, d2", 0x1e621820),
+            ("fsqrt s0, s1", 0x1e21c020),
+            ("fsqrt d0, d1", 0x1e61c020),
+            ("fneg s0, s1", 0x1e214020),
+            ("fneg d0, d1", 0x1e614020),
+            ("fabs s0, s1", 0x1e20c020),
+            ("fabs d0, d1", 0x1e60c020),
+            ("fcmp s0, s1", 0x1e212000),
+            ("fcmp d0, d1", 0x1e612000),
+            ("fcmpe s0, s1", 0x1e212010),
+            ("fcmpe d0, d1", 0x1e612010),
+            ("fcmp s0, #0.0", 0x1e202008),
+            ("fcmp d0, #0.0", 0x1e602008),
+            ("fcvt d0, s1", 0x1e22c020),
+            ("fcvt s0, d1", 0x1e624020),
+            ("fcvtzs w0, s1", 0x1e380020),
+            ("fcvtzs w0, d1", 0x1e780020),
+            ("fcvtzs x0, s1", 0x9e380020),
+            ("fcvtzs x0, d1", 0x9e780020),
+            ("fcvtzu x0, d1", 0x9e790020),
+            ("scvtf s0, w1", 0x1e220020),
+            ("scvtf s0, x1", 0x9e220020),
+            ("scvtf d0, w1", 0x1e620020),
+            ("scvtf d0, x1", 0x9e620020),
+            ("ucvtf d0, x1", 0x9e630020),
+            ("fcsel s0, s1, s2, eq", 0x1e220c20),
+            ("fcsel d0, d1, d2, ne", 0x1e621c20),
+            ("ldr s0, [x1]", 0xbd400020),
+            ("ldr s0, [x1, #4]", 0xbd400420),
+            ("ldr s0, [x1, #-4]", 0xbc5fc020),
+            ("str s0, [x1]", 0xbd000020),
+            ("str d0, [x1]", 0xfd000020),
+            ("str d0, [x1, #-8]", 0xfc1f8020),
+            ("ldur d0, [x1, #-8]", 0xfc5f8020),
+            ("ldr d0, [x1, #8]", 0xfd400420),
+            ("ldr s0, [x1, x2, lsl #2]", 0xbc627820),
+            ("ldr d0, [x1, x2, lsl #3]", 0xfc627820),
+            ("ldr q0, [x1]", 0x3dc00020),
+            ("str q0, [x1]", 0x3d800020),
+            ("ldr q0, [x1, #16]", 0x3dc00420),
+            ("stur q0, [x1, #-16]", 0x3c9f0020),
+            ("stp q0, q1, [x1, #32]", 0xad010420),
+            ("ldp q0, q1, [x1, #32]", 0xad410420),
+            ("stp q0, q1, [sp, #-32]!", 0xadbf07e0),
+            ("ldp q0, q1, [sp], #32", 0xacc107e0),
+            ("stp d0, d1, [x1, #16]", 0x6d010420),
+            ("ldp d0, d1, [x1, #16]", 0x6d410420),
+            ("stp s0, s1, [x1, #8]", 0x2d010420),
+            ("ldp s0, s1, [x1, #8]", 0x2d410420),
+            ("ldr s0, [x1], #4", 0xbc404420),
+            ("str d0, [x1], #-8", 0xfc1f8420),
         ]);
     }
 

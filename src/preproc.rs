@@ -38,6 +38,9 @@ pub struct PreprocOpts {
     /// Assembly input (.s/.S): `#` lines that are not valid directives are
     /// comments (GCC extension for assembly preprocessing).
     pub assembly: bool,
+    /// Whether `#` starts a GAS line comment in assembly mode. True on x86
+    /// and RISC-V; false on AArch64, where `#` introduces immediates.
+    pub hash_comment: bool,
     /// Extra macros defined via -imacros files (already applied by caller ordering if needed).
     pub warnings_as_errors: bool,
     /// Files processed before the main file; their macros are collected, tokens discarded.
@@ -57,6 +60,7 @@ impl Default for PreprocOpts {
             undefs: Vec::new(),
             nostdinc: false,
             assembly: false,
+            hash_comment: true,
             warnings_as_errors: false,
             imacros: Vec::new(),
             includes_first: Vec::new(),
@@ -487,12 +491,12 @@ fn parse_number_wrap(raw: &str) -> NumLit {
 }
 
 fn tokenize_strict(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    tokenize_strict_asm(src, file, map, false)
+    tokenize_strict_asm(src, file, map, false, false)
 }
 
-fn tokenize_strict_asm(src: &str, file: u32, map: &SourceMap, assembly: bool) -> Result<Vec<Token>, String> {
+fn tokenize_strict_asm(src: &str, file: u32, map: &SourceMap, assembly: bool, hash_comment: bool) -> Result<Vec<Token>, String> {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::lexer::tokenize_asm(src, file, map, assembly)
+        crate::lexer::tokenize_asm(src, file, map, assembly, hash_comment)
     }));
     match res {
         Ok(Ok(v)) => Ok(v),
@@ -502,7 +506,7 @@ fn tokenize_strict_asm(src: &str, file: u32, map: &SourceMap, assembly: bool) ->
 }
 
 fn tokenize_lenient(src: &str, file: u32, map: &SourceMap) -> Vec<Token> {
-    match tokenize_strict_asm(src, file, map, false) {
+    match tokenize_strict_asm(src, file, map, false, false) {
         Ok(v) => v.into_iter().filter(|t| !matches!(t.kind, TokKind::Eof)).collect(),
         Err(_) => mini_tokenize(src, file),
     }
@@ -1969,7 +1973,7 @@ impl Preproc {
         caller: &mut SourceMap,
         out: &mut Vec<Token>,
     ) -> Result<(), String> {
-        let toks = tokenize_strict_asm(text, file_id, &self.mirror.clone(), self.opts.assembly)?;
+        let toks = tokenize_strict_asm(text, file_id, &self.mirror.clone(), self.opts.assembly, self.opts.hash_comment)?;
         let toks: Vec<Token> = toks.into_iter()
             .filter(|t| !matches!(t.kind, TokKind::Eof))
             .collect();

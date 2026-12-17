@@ -11,11 +11,11 @@
 use crate::token::{CharKind, NumLit, SourceMap, Span, TokKind, Token};
 
 pub fn tokenize(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, false).run()
+    Lexer::new(src, file, map, false, false).run()
 }
 
-pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, assembly).run()
+pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool, hash_comment: bool) -> Result<Vec<Token>, String> {
+    Lexer::new(src, file, map, assembly, hash_comment).run()
 }
 
 /// Parse a numeric literal body (already lexed raw text) into NumLit fields.
@@ -381,11 +381,12 @@ struct Lexer<'a> {
     pending_space: bool,
     pending_splice: bool,
     assembly: bool,
+    hash_comment: bool,
     line_directive: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &str, file: u32, map: &'a SourceMap, assembly: bool) -> Self {
+    fn new(src: &str, file: u32, map: &'a SourceMap, assembly: bool, hash_comment: bool) -> Self {
         let srcb = src.as_bytes();
         let mut b: Vec<u8> = Vec::with_capacity(srcb.len());
         let mut lines: Vec<u32> = Vec::with_capacity(srcb.len());
@@ -457,6 +458,7 @@ impl<'a> Lexer<'a> {
             pending_space: false,
             pending_splice: false,
             assembly,
+            hash_comment,
             line_directive: false,
         }
     }
@@ -550,7 +552,7 @@ impl<'a> Lexer<'a> {
                 // when followed by an actual directive name or a line-marker
                 // number (e.g. `# 1 "file"`); otherwise it is a GAS comment
                 // (kernel header.S has indented `# ... Don't` comments).
-                Some(b'#') if self.assembly && !self.line_directive
+                Some(b'#') if self.assembly && self.hash_comment && !self.line_directive
                     && (!self.at_bol || !self.asm_hash_starts_directive()) =>
                 {
                     self.pending_space = true;

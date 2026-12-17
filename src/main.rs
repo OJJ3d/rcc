@@ -2286,6 +2286,7 @@ fn build_preproc_opts_for(
         undefs,
         nostdinc: d.nostdinc,
         assembly: matches!(lang, Lang::Assembler | Lang::AssemblerCpp),
+        hash_comment: tgt.arch != Arch::Aarch64,
         warnings_as_errors: d.werror,
         imacros,
         includes_first,

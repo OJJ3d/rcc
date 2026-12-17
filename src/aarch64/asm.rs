@@ -181,7 +181,7 @@ impl Asm {
     }
 
     fn err(&self, msg: impl Into<String>) -> String {
-        format!("rcc: assember error ({}): {}", self.display, msg.into())
+        format!("rcc: assembler error ({}): {}", self.display, msg.into())
     }
 
     fn get_sec(&mut self, name: &str) -> usize {
@@ -2199,4 +2199,158 @@ pub fn assemble_text_to_object(text: &str, display: &str) -> Result<ObjectFile, 
 pub fn assemble_text(text: &str, display: &str) -> Result<Vec<u8>, String> {
     let obj = assemble_text_to_object(text, display)?;
     Ok(crate::elf::write_object(&obj, 183, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::parse_elf;
+
+    fn assemble(text: &str) -> crate::elf::ElfFile {
+        let bytes = assemble_text(text, "<test>").expect("assemble");
+        parse_elf(&bytes).expect("parse_elf")
+    }
+
+    fn sym<'a>(f: &'a crate::elf::ElfFile, name: &str) -> &'a crate::elf::ElfSymbol {
+        f.symbols
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("symbol {} not found", name))
+    }
+
+    #[test]
+    fn emits_sections_symbols_and_standard_relocations() {
+        let f = assemble(
+            r#"
+            .text
+            .globl foo
+            .type foo, %function
+            foo:
+                stp x29, x30, [sp, #-16]!
+                bl ext
+                adrp x0, data
+                add x0, x0, :lo12:data
+                bl foo
+                ldp x29, x30, [sp], #16
+                ret
+            .size foo, .-foo
+            .data
+            .globl data
+            .type data, %object
+            data:
+                .quad extfunc + 8
+                .word 0x12345678
+            .size data, .-data
+            .bss
+            .balign 8
+            buf:
+                .zero 16
+            "#,
+        );
+        assert_eq!(f.machine, 183);
+        assert_eq!(f.ty, 1); // ET_REL
+        let foo = sym(&f, "foo");
+        assert_eq!(foo.bind(), STB_GLOBAL);
+        assert_eq!(foo.ty(), STT_FUNC);
+        assert_eq!(foo.size, 28);
+        let ext = sym(&f, "ext");
+        assert_eq!(ext.bind(), STB_GLOBAL);
+        assert_eq!(ext.shndx, 0);
+        assert_eq!(sym(&f, "data").size, 12);
+        let bss = f.sections.iter().find(|s| s.name == ".bss").unwrap();
+        assert_eq!(bss.ty, SHT_NOBITS);
+        assert_eq!(bss.flags & (SHF_ALLOC | SHF_WRITE), SHF_ALLOC | SHF_WRITE);
+        assert_eq!(bss.data.len(), 16);
+        // Relocation types: CALL26, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC, ABS64.
+        let mut types: Vec<u32> = f.relocs.iter().map(|r| r.ty).collect();
+        types.sort_unstable();
+        assert_eq!(types, vec![257, 275, 277, 283, 283]);
+    }
+
+    #[test]
+    fn resolves_local_branches_numeric_labels_and_literal_pool() {
+        let f = assemble(
+            r#"
+            .text
+            .globl f
+            f:
+            1:
+                cbz x0, 2f
+                b 1b
+                ldr x1, =0x1122334455667788
+            2:
+                ret
+            "#,
+        );
+        let text = f.sections.iter().find(|s| s.name == ".text").unwrap();
+        // cbz x0, +12 => imm19 = 3 ; b -4 => imm26 = 0x3ffffff
+        let w0 = u32::from_le_bytes(text.data[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(text.data[4..8].try_into().unwrap());
+        let w2 = u32::from_le_bytes(text.data[8..12].try_into().unwrap());
+        assert_eq!(w0, 0xb4000060);
+        assert_eq!(w1, 0x17ff_ffff);
+        assert_eq!(w2, 0x5800_0041); // ldr x1, lit(+8)
+        assert!(f.relocs.is_empty());
+        // literal 0x1122334455667788 sits after ret (aligned 8)
+        let lit_off = 16;
+        assert_eq!(
+            u64::from_le_bytes(text.data[lit_off..lit_off + 8].try_into().unwrap()),
+            0x1122334455667788
+        );
+    }
+
+    #[test]
+    fn data_expressions_and_aliases() {
+        let f = assemble(
+            r#"
+            .text
+            .globl real
+            .type real, %function
+            real:
+                ret
+            .globl alias
+            .type alias, %function
+            .set alias, real
+            .data
+            .globl ptrs
+            ptrs:
+                .quad alias
+                .word 0x11223344
+            .data
+            loc:
+                .word loc2 - loc
+            loc2:
+                .word 7
+            .section .tbss,"awT",%nobits
+            .type tlsvar, %tls_object
+            .globl tlsvar
+            .balign 4
+            tlsvar:
+                .zero 4
+            "#,
+        );
+        let alias = sym(&f, "alias");
+        let real = sym(&f, "real");
+        assert_eq!(alias.value, real.value);
+        assert_eq!(alias.ty(), STT_FUNC);
+        // `.word loc2 - loc` = 4, resolved at assembly time, stored inline.
+        let data = f.sections.iter().find(|s| s.name == ".data").unwrap();
+        assert_eq!(u32::from_le_bytes(data.data[12..16].try_into().unwrap()), 4);
+        // .quad alias is an ABS64 relocation against the GLOBAL alias symbol.
+        let r = f.relocs.iter().find(|r| r.ty == 257).expect("ABS64 reloc");
+        assert_eq!(f.symbols[r.sym].name, "alias");
+        assert_eq!(r.addend, 0);
+        let tls = sym(&f, "tlsvar");
+        assert_eq!(tls.ty(), STT_TLS);
+        let tbss = f.sections.iter().find(|s| s.name == ".tbss").unwrap();
+        assert!(tbss.flags & SHF_TLS != 0);
+        assert_eq!(tbss.ty, SHT_NOBITS);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(assemble_text("mov x0, #1\n", "<test>").is_ok());
+        assert!(assemble_text(".unknown_directive 1\n", "<test>").is_err());
+        assert!(assemble_text("blargh x0, x1\n", "<test>").is_err());
+    }
 }
