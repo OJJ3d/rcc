@@ -937,3 +937,64 @@ fn union_designated_initializers_keep_all_anonymous_struct_fields() {
         "expected non-zero counter stores for old and new, got {counter_stores}"
     );
 }
+
+#[test]
+fn block_scope_static_initializers_reference_self_and_sibling_statics() {
+    let m = lower_src(
+        "struct list_head { struct list_head *next, *prev; };\n\
+         struct work_struct { unsigned long data; struct list_head entry; void (*func)(struct work_struct *); };\n\
+         struct delayed_work { struct work_struct work; };\n\
+         static void cb(struct work_struct *w) { (void)w; }\n\
+         int shadowed = 99;\n\
+         void f(void) {\n\
+           static struct delayed_work next = {\n\
+             .work = { .data = 0xfffffffe0UL, .entry = { &next.work.entry, &next.work.entry }, .func = cb },\n\
+           };\n\
+           static int a = 1;\n\
+           static int *p = &a;\n\
+           static int shadowed = 5;\n\
+           static int *q = &shadowed;\n\
+           (void)next; (void)p; (void)q;\n\
+         }\n",
+        false,
+    );
+    fn expect_global(c: &IrConst) -> (&str, i64) {
+        match c {
+            IrConst::Global(s, o) => (s.as_str(), *o),
+            other => panic!("expected Global, got {other:?}"),
+        }
+    }
+    let next = m.globals.iter().find(|g| g.name.starts_with("next.")).expect("mangled next");
+    let mangled_next = next.name.clone();
+    match next.init.as_ref().unwrap() {
+        IrConst::Struct(dw) => match &dw[0] {
+            IrConst::Struct(work) => {
+                assert_eq!(work[0], IrConst::Int(0xfffffffe0));
+                match &work[1] {
+                    IrConst::Struct(entry) => {
+                        assert_eq!(expect_global(&entry[0]), (mangled_next.as_str(), 8));
+                        assert_eq!(expect_global(&entry[1]), (mangled_next.as_str(), 8));
+                    }
+                    other => panic!("expected entry struct, got {other:?}"),
+                }
+                assert_eq!(expect_global(&work[2]), ("cb", 0));
+            }
+            other => panic!("expected work struct, got {other:?}"),
+        },
+        other => panic!("expected delayed_work struct, got {other:?}"),
+    }
+    let a = m.globals.iter().find(|g| g.name.starts_with("a.")).expect("mangled a");
+    let p = m.globals.iter().find(|g| g.name.starts_with("p.")).expect("mangled p");
+    assert_eq!(
+        p.init.as_ref().unwrap(),
+        &IrConst::Global(a.name.clone(), 0),
+        "p should point to block static a"
+    );
+    let shadow = m.globals.iter().find(|g| g.name.starts_with("shadowed.")).expect("mangled shadowed");
+    let q = m.globals.iter().find(|g| g.name.starts_with("q.")).expect("mangled q");
+    assert_eq!(
+        q.init.as_ref().unwrap(),
+        &IrConst::Global(shadow.name.clone(), 0),
+        "q should point to block static shadowing global"
+    );
+}

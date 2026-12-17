@@ -744,17 +744,18 @@ impl<'a> Lowerer<'a> {
     pub(super) fn addr_const(&mut self, e: &Expr) -> Option<(String, i64)> {
         match &e.kind {
             ExprKind::Ident(name) => {
+                // Local scope bindings shadow file-scope symbols. Block-scope
+                // statics are mangled and live only in the local scope map; a
+                // static initializer (including a self-reference or a reference
+                // to an earlier block static) must resolve to that object.
+                if let Some(vi) = self.lookup_var(name) {
+                    return match vi.kind {
+                        VarKind::Global(g) => Some((g, 0)),
+                        _ => None,
+                    };
+                }
                 if let Some(sym) = self.symbols.get(name) {
                     return Some((sym.emitted.clone(), 0));
-                }
-                // Block-scope static objects are mangled and live only in the
-                // local scope map; a static initializer elsewhere in the same
-                // function (e.g. a TypeInfo pointing at a local static
-                // InterfaceInfo array) must still resolve to that object.
-                if let Some(vi) = self.lookup_var(name) {
-                    if let VarKind::Global(g) = vi.kind {
-                        return Some((g, 0));
-                    }
                 }
                 None
             }
@@ -1879,7 +1880,11 @@ impl<'a> Lowerer<'a> {
             Some(init) => self.infer_array_ty(&decl.ty, init),
             None => decl.ty.clone(),
         };
-        let init_c = decl.init.as_ref().map(|init| self.init_to_const(&eff_ty, init));
+        // Point of declaration precedes the initializer: register the mangled
+        // binding before evaluating it so self-references resolve.
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(decl.name.clone(), VarInfo { ty: eff_ty.clone(), kind: VarKind::Global(mangled.clone()) });
+        }
         let is_tls = decl.storage == Storage::ThreadLocal
             || decl.storage == Storage::StaticThreadLocal
             || decl.storage == Storage::ExternThreadLocal;
@@ -1899,12 +1904,14 @@ impl<'a> Lowerer<'a> {
             common: false,
             is_thread_local: is_tls,
             section: attr_str_arg(&decl.attrs, &["section"]),
-            init: init_c,
+            init: None,
             alias: None,
             used: has_attr_named(&decl.attrs, &["used"]),
             align_override: decl.ty.align_override.or_else(|| attr_aligned(&decl.attrs)),
         });
         self.global_index.insert(mangled.clone(), idx);
+        let init_c = decl.init.as_ref().map(|init| self.init_to_const(&eff_ty, init));
+        self.out.globals[idx].init = init_c;
         self.static_keys.insert(key, (mangled.clone(), eff_ty.clone()));
         (mangled, eff_ty)
     }
