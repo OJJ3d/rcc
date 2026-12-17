@@ -739,6 +739,15 @@ impl<'a> Lowerer<'a> {
                 if let Some(sym) = self.symbols.get(name) {
                     return Some((sym.emitted.clone(), 0));
                 }
+                // Block-scope static objects are mangled and live only in the
+                // local scope map; a static initializer elsewhere in the same
+                // function (e.g. a TypeInfo pointing at a local static
+                // InterfaceInfo array) must still resolve to that object.
+                if let Some(vi) = self.lookup_var(name) {
+                    if let VarKind::Global(g) = vi.kind {
+                        return Some((g, 0));
+                    }
+                }
                 None
             }
             ExprKind::StrLit { bytes, ty } => {
