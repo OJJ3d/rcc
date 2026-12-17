@@ -3763,3 +3763,6 @@ fn main() {
     let _ = io::stdout().flush();
     std::process::exit(code);
 }
+
+#[cfg(test)]
+mod driver_tests;
