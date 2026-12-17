@@ -213,6 +213,7 @@ pub fn classify_args(
     named_count: usize,
     init_gp: usize,
     dynamic: &[bool],
+    float_abi: u8,
 ) -> ArgsClass {
     let mut gp = init_gp;
     let mut fp = 0usize;
@@ -281,9 +282,9 @@ pub fn classify_args(
                 args.push(ArgClass { pieces });
                 continue;
             }
-            // Try FP flattening for named args under LP64D.
+            // Try FP flattening for named args under the hardware-float ABI.
             let mut flushed = false;
-            if is_named && !ty.is_vector {
+            if is_named && !ty.is_vector && float_abi >= 4 {
                 let mut leaves = Vec::new();
                 if flatten_leaves(&ty, 0, model, structs, &mut leaves).is_some() {
                     match leaves.as_slice() {
@@ -382,7 +383,8 @@ pub fn classify_args(
         if let Some(bits) = float_bits(&ty) {
             if bits == 32 || bits == 64 {
                 let sz = if bits == 32 { 4 } else { 8 };
-                if is_named && fp < 8 {
+                let fp_ok = (bits == 32 && float_abi >= 2) || (bits == 64 && float_abi >= 4);
+                if is_named && fp_ok && fp < 8 {
                     pieces.push(Piece::FpScalar {
                         loc: Loc::Fp(fp),
                         src_off: 0,
@@ -502,7 +504,7 @@ pub fn classify_args(
 
 /// Classify a return type. Hidden returns are aggregates larger than 2*XLEN
 /// (callee receives the destination pointer in a0 and copies into it).
-pub fn classify_return(ty: &Type, model: &DataModel, structs: &StructTable) -> RetClass {
+pub fn classify_return(ty: &Type, model: &DataModel, structs: &StructTable, float_abi: u8) -> RetClass {
     let ty = norm_ty(ty, structs);
     if ty.is_void() {
         return RetClass {
@@ -514,12 +516,25 @@ pub fn classify_return(ty: &Type, model: &DataModel, structs: &StructTable) -> R
     if let Some(bits) = float_bits(&ty) {
         if bits == 32 || bits == 64 {
             let sz = if bits == 32 { 4 } else { 8 };
+            let fp_ok = (bits == 32 && float_abi >= 2) || (bits == 64 && float_abi >= 4);
+            if fp_ok {
+                return RetClass {
+                    hidden: false,
+                    pieces: vec![Piece::FpScalar {
+                        loc: Loc::Fp(0),
+                        src_off: 0,
+                        size: sz,
+                    }],
+                    size: sz,
+                };
+            }
             return RetClass {
                 hidden: false,
-                pieces: vec![Piece::FpScalar {
-                    loc: Loc::Fp(0),
+                pieces: vec![Piece::GpScalar {
+                    loc: Loc::Gp(0),
                     src_off: 0,
                     size: sz,
+                    signed: false,
                 }],
                 size: sz,
             };
@@ -549,7 +564,7 @@ pub fn classify_return(ty: &Type, model: &DataModel, structs: &StructTable) -> R
                 size: 0,
             };
         }
-        if !ty.is_vector {
+        if !ty.is_vector && float_abi >= 4 {
             let mut leaves = Vec::new();
             if flatten_leaves(&ty, 0, model, structs, &mut leaves).is_some() {
                 match leaves.as_slice() {

@@ -166,6 +166,10 @@ pub(super) struct Section {
     pub entsize: u64,
     pub data: Vec<u8>,
     pub nobits_size: u64,
+    /// GNU as `.subsection N` streams are emitted into the base section at
+    /// finalization (subsection 0 first, then 1, 2, ... in numeric order).
+    pub subsection_of: Option<usize>,
+    pub subsection_num: u64,
 }
 
 impl Section {
@@ -206,6 +210,9 @@ impl Section {
 pub(super) enum FixKind {
     Data32,
     Data64,
+    DataAdd(u8),
+    DataSub(u8),
+    DataSmall(u8),
     Hi20,
     Lo12I,
     Lo12S,
@@ -218,6 +225,8 @@ pub(super) enum FixKind {
     PcrelLo12S,
     Branch,
     Jal,
+    CBranch,
+    CJ,
     CallPlt,
     Li { rd: u8, slots: usize },
 }
@@ -318,6 +327,8 @@ impl Assembler {
             entsize: entsize.unwrap_or(0),
             data: Vec::new(),
             nobits_size: 0,
+            subsection_of: None,
+            subsection_num: 0,
         });
         idx
     }
@@ -370,6 +381,10 @@ impl Assembler {
         self.sections[self.cur].emit_bytes(&w.to_le_bytes())
     }
 
+    pub(super) fn emit_half(&mut self, h: u16) -> Result<(), String> {
+        self.sections[self.cur].emit_bytes(&h.to_le_bytes())
+    }
+
     pub(super) fn eval_now(&self, e: &Expr) -> Result<Target, String> {
         let sec = self.cur;
         let off = self.cur_pos();
@@ -413,11 +428,46 @@ impl Assembler {
     fn assemble_source(&mut self, text: &str) -> Result<(), String> {
         let mut in_block_comment = false;
         // Handle simple `.macro` definitions and `.rept` blocks with a line queue.
-        let mut lines: Vec<(usize, String)> = text
+        let raw: Vec<(usize, String)> = text
             .lines()
             .enumerate()
             .map(|(i, l)| (i + 1, l.to_string()))
             .collect();
+        // GNU as allows an expression to continue across newlines after a
+        // binary operator (preprocessed kernel headers produce e.g.
+        // ".short 0x0200 |\n0x0002 |\n0x0004"). Join such physical lines.
+        let mut lines: Vec<(usize, String)> = Vec::with_capacity(raw.len());
+        let mut i = 0usize;
+        while i < raw.len() {
+            let (ln, mut s) = raw[i].clone();
+            loop {
+                let t = s.trim_end();
+                let ends_op = t.chars().last().map_or(false, |c| {
+                    matches!(
+                        c,
+                        '|' | '&' | '^' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | ','
+                            | '('
+                    )
+                });
+                let next_cont = if i + 1 < raw.len() {
+                    let n = raw[i + 1].1.trim_start();
+                    n.chars()
+                        .next()
+                        .map_or(false, |c| matches!(c, '|' | '&' | '^' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | ','))
+                } else {
+                    false
+                };
+                if (ends_op || next_cont) && i + 1 < raw.len() {
+                    i += 1;
+                    s.push(' ');
+                    s.push_str(&raw[i].1);
+                } else {
+                    break;
+                }
+            }
+            lines.push((ln, s));
+            i += 1;
+        }
         self.process_lines(&mut lines, 0, &mut in_block_comment)
     }
 
@@ -493,21 +543,150 @@ impl Assembler {
                     body.push(bc);
                 }
                 for _ in 0..count {
-                    for b in &body {
-                        let expanded = self.expand_macros_in_line(b, &macros, 0)?;
-                        for el in expanded {
-                            let mut sub: Vec<(usize, String)> = vec![(start_line, el)];
-                            self.process_lines(&mut sub, depth + 1, in_block_comment)?;
-                        }
-                    }
+                    let block: Vec<(usize, String)> =
+                        body.iter().map(|b| (start_line, b.clone())).collect();
+                    let mut sub = self.expand_macro_block(&block, &macros, 0)?;
+                    self.process_lines(&mut sub, depth + 1, in_block_comment)?;
                 }
                 continue;
             }
-            if line == ".endm" || line.starts_with(".altmacro") {
+            // `.irp sym, values...` / `.irpc sym, chars` until `.endr`
+            if let Some(rest) = strip_directive(&line, ".irp") {
+                let rest = rest.trim();
+                let comma = rest
+                    .find(|c: char| c == ',' || c.is_whitespace())
+                    .unwrap_or(rest.len());
+                let sym = rest[..comma].trim().trim_start_matches('\\').to_string();
+                let vals = rest[comma..].trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+                let vals: Vec<String> = split_args(vals)?
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut body = Vec::new();
+                let mut nest = 0usize;
+                let start_line = *lineno;
+                while i < snapshot.len() {
+                    let (_, bl) = &snapshot[i];
+                    let mut dummy = false;
+                    let bc = strip_comments(bl, &mut dummy).trim().to_string();
+                    i += 1;
+                    if bc.starts_with(".irp") || bc.starts_with(".rept") {
+                        nest += 1;
+                    }
+                    if bc == ".endr" {
+                        if nest == 0 {
+                            break;
+                        }
+                        nest -= 1;
+                    }
+                    body.push(bc);
+                }
+                for val in &vals {
+                    let block: Vec<(usize, String)> = body
+                        .iter()
+                        .map(|b| {
+                            (
+                                start_line,
+                                b.replace(&format!("\\{}", sym), val),
+                            )
+                        })
+                        .collect();
+                    let mut sub = self.expand_macro_block(&block, &macros, 0)?;
+                    self.process_lines(&mut sub, depth + 1, in_block_comment)?;
+                }
                 continue;
             }
-            if line.starts_with(".irp") || line.starts_with(".irpc") {
-                return Err(self.err(format!("unsupported directive: {}", line.split_whitespace().next().unwrap_or(""))));
+            if let Some(rest) = strip_directive(&line, ".irpc") {
+                let rest = rest.trim();
+                let comma = rest
+                    .find(|c: char| c == ',' || c.is_whitespace())
+                    .unwrap_or(rest.len());
+                let sym = rest[..comma].trim().trim_start_matches('\\').to_string();
+                let sval = unquote_trim(
+                    rest[comma..].trim_start_matches(|c: char| c == ',' || c.is_whitespace()),
+                );
+                let mut body = Vec::new();
+                let mut nest = 0usize;
+                let start_line = *lineno;
+                while i < snapshot.len() {
+                    let (_, bl) = &snapshot[i];
+                    let mut dummy = false;
+                    let bc = strip_comments(bl, &mut dummy).trim().to_string();
+                    i += 1;
+                    if bc.starts_with(".irp") || bc.starts_with(".rept") {
+                        nest += 1;
+                    }
+                    if bc == ".endr" {
+                        if nest == 0 {
+                            break;
+                        }
+                        nest -= 1;
+                    }
+                    body.push(bc);
+                }
+                for ch in sval.chars() {
+                    let val = ch.to_string();
+                    let block: Vec<(usize, String)> = body
+                        .iter()
+                        .map(|b| {
+                            (
+                                start_line,
+                                b.replace(&format!("\\{}", sym), &val),
+                            )
+                        })
+                        .collect();
+                    let mut sub = self.expand_macro_block(&block, &macros, 0)?;
+                    self.process_lines(&mut sub, depth + 1, in_block_comment)?;
+                }
+                continue;
+            }
+            if let Some(rest) = strip_directive(&line, ".if") {
+                let cond = self.eval_cond(rest.trim())?;
+                let mut then_lines: Vec<(usize, String)> = Vec::new();
+                let mut else_lines: Vec<(usize, String)> = Vec::new();
+                let mut in_else = false;
+                let mut nest = 0usize;
+                while i < snapshot.len() {
+                    let (bln, bl) = &snapshot[i];
+                    let mut dummy = false;
+                    let bc = strip_comments(bl, &mut dummy).trim().to_string();
+                    i += 1;
+                    if bc.starts_with(".if") {
+                        nest += 1;
+                        (if in_else { &mut else_lines } else { &mut then_lines }).push((*bln, bc));
+                        continue;
+                    }
+                    if bc == ".endif" || bc.starts_with(".endif ") {
+                        if nest == 0 {
+                            break;
+                        }
+                        nest -= 1;
+                        (if in_else { &mut else_lines } else { &mut then_lines }).push((*bln, bc));
+                        continue;
+                    }
+                    if nest == 0 && (bc == ".else" || bc.starts_with(".else ") || bc.starts_with(".elseif")) {
+                        if in_else {
+                            return Err(self.err("duplicate .else"));
+                        }
+                        if bc.starts_with(".elseif") {
+                            return Err(self.err(".elseif is not supported"));
+                        }
+                        in_else = true;
+                        continue;
+                    }
+                    (if in_else { &mut else_lines } else { &mut then_lines }).push((*bln, bc));
+                }
+                let chosen = if cond { then_lines } else { else_lines };
+                let mut sub = self.expand_macro_block(&chosen, &macros, 0)?;
+                self.process_lines(&mut sub, depth + 1, in_block_comment)?;
+                continue;
+            }
+            if line != ".endif" && line != ".else" && !line.starts_with(".else ") {
+                // ignore stray conditional terminators only if they appear due to unsupported forms
+            }
+            if line == ".endm" || line.starts_with(".altmacro") {
+                continue;
             }
             // expand macros: if first token names a macro, substitute and process recursively.
             let first = line
@@ -515,16 +694,35 @@ impl Assembler {
                 .next()
                 .unwrap_or("");
             if macros.contains_key(first) {
-                let expanded = self.expand_macros_in_line(&line, &macros, 0)?;
-                for el in expanded {
-                    let mut sub: Vec<(usize, String)> = vec![(*lineno, el)];
-                    self.process_lines(&mut sub, depth + 1, in_block_comment)?;
-                }
+                let block = vec![(*lineno, line.clone())];
+                let mut sub = self.expand_macro_block(&block, &macros, 0)?;
+                self.process_lines(&mut sub, depth + 1, in_block_comment)?;
                 continue;
             }
             self.process_statement(&line)?;
         }
         Ok(())
+    }
+
+    fn expand_macro_block(
+        &self,
+        lines: &[(usize, String)],
+        macros: &HashMap<String, (Vec<(String, Option<String>)>, Vec<String>)>,
+        depth: usize,
+    ) -> Result<Vec<(usize, String)>, String> {
+        let mut out = Vec::new();
+        for (ln, l) in lines {
+            if l.trim().is_empty() {
+                continue;
+            }
+            let expanded = self.expand_macros_in_line(l, macros, depth)?;
+            for e in expanded {
+                if !e.trim().is_empty() {
+                    out.push((*ln, e));
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn expand_macros_in_line(
@@ -554,14 +752,24 @@ impl Assembler {
         let Some((params, body)) = macros.get(head) else {
             return Ok(vec![line.to_string()]);
         };
-        let args = split_args(rest)?;
+        let mut args = split_macro_args(rest)?;
+        if args.len() == 1 && args[0].is_empty() {
+            args.clear();
+        }
+        // GNU as strips one pair of surrounding quotes from a quoted macro
+        // argument (kernel macros pass instruction text as "..." strings).
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|a| unquote_macro_arg(a.trim()))
+            .collect();
         let mut map: HashMap<String, String> = HashMap::new();
         for (idx, (pname, default)) in params.iter().enumerate() {
-            let val = args
-                .get(idx)
-                .cloned()
-                .or_else(|| default.clone())
-                .ok_or_else(|| self.err(format!("macro '{}' missing argument '{}'", head, pname)))?;
+            let arg = args.get(idx).map(|s| s.trim().to_string());
+            let val = match arg {
+                Some(a) if !a.is_empty() => Some(a),
+                _ => default.clone(),
+            }
+            .ok_or_else(|| self.err(format!("macro '{}' missing argument '{}'", head, pname)))?;
             map.insert(pname.clone(), val.trim().to_string());
         }
         let mut out = Vec::new();
@@ -592,7 +800,71 @@ impl Assembler {
         }
     }
 
+    /// Evaluate a `.org` location: an absolute constant or a label in the
+    /// current section (e.g. `.org 2b + 12` in kernel __bug_table).
+    fn eval_directive_org(&self, s: &str) -> Result<i64, String> {
+        let mut nl = self.numlabels.clone();
+        let e = parse_expr_str(s, &mut nl)?;
+        match eval_expr(&e, &self.symbols, self.cur, self.cur_pos())? {
+            Target::Const(v) => Ok(v),
+            Target::Sym { loc: Some((sec, off)), addend, .. } if sec == self.cur => {
+                Ok(off as i64 + addend)
+            }
+            Target::Loc { sec, off, addend } if sec == self.cur => {
+                Ok(off as i64 + addend)
+            }
+            _ => Err(self.err(format!("expected constant expression, got '{}'", s))),
+        }
+    }
+
+    /// Evaluate an assembler `.if` condition (supports ||, &&, !, comparisons
+    /// and arithmetic expressions).
+    fn eval_cond(&self, s: &str) -> Result<bool, String> {
+        let s = s.trim();
+        let s = if s.starts_with('(') && s.ends_with(')') && matching_outer_parens(s) {
+            &s[1..s.len() - 1]
+        } else {
+            s
+        };
+        if let Some(idx) = find_top_op(s, "||") {
+            return Ok(self.eval_cond(&s[..idx])? || self.eval_cond(&s[idx + 2..])?);
+        }
+        if let Some(idx) = find_top_op(s, "&&") {
+            return Ok(self.eval_cond(&s[..idx])? && self.eval_cond(&s[idx + 2..])?);
+        }
+        if let Some(rest) = s.strip_prefix('!') {
+            if !rest.starts_with('=') {
+                return Ok(!self.eval_cond(rest)?);
+            }
+        }
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            if let Some(idx) = find_top_op(s, op) {
+                let l = self.eval_directive_const(s[..idx].trim())?;
+                let r = self.eval_directive_const(s[idx + op.len()..].trim())?;
+                return Ok(match op {
+                    "==" => l == r,
+                    "!=" => l != r,
+                    "<=" => l <= r,
+                    ">=" => l >= r,
+                    "<" => l < r,
+                    _ => l > r,
+                });
+            }
+        }
+        Ok(self.eval_directive_const(s)? != 0)
+    }
+
     fn process_statement(&mut self, line: &str) -> Result<(), String> {
+        for part in split_semicolons(line) {
+            let p = part.trim();
+            if !p.is_empty() {
+                self.process_statement_one(p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_statement_one(&mut self, line: &str) -> Result<(), String> {
         let mut s = line.trim();
         // leading labels
         loop {
@@ -607,14 +879,16 @@ impl Assembler {
                     colon = Some(idx);
                     break;
                 }
-                if !in_str && (ch == ' ' || ch == '\t') {
-                    break;
-                }
             }
             let Some(ci) = colon else { break };
             let label = s[..ci].trim();
+            // GNU as allows whitespace before the colon (`886 :`), but the
+            // part before it must still be a single label token.
             if label.is_empty() {
                 return Err(self.err("empty label"));
+            }
+            if label.split_whitespace().count() != 1 {
+                break;
             }
             if label.bytes().all(|b| b.is_ascii_digit()) && !label.is_empty() {
                 let num: u32 = label
@@ -722,7 +996,54 @@ impl Assembler {
                     self.cur = p;
                 }
             }
-            ".subsection" => {}
+            ".subsection" => {
+                let num = if rest.trim().is_empty() {
+                    0
+                } else {
+                    self.eval_directive_const(rest.trim())?
+                };
+                if num < 0 {
+                    return Err(self.err("negative subsection"));
+                }
+                let cur_name = self.sections[self.cur].name.clone();
+                let base = {
+                    let mut b = cur_name.as_str();
+                    if let Some(dot) = b.rfind('.') {
+                        let suffix = &b[dot + 1..];
+                        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                            b = &b[..dot];
+                        }
+                    }
+                    b.to_string()
+                };
+                let target = if num == 0 {
+                    base.clone()
+                } else {
+                    format!("{}.{}", base, num)
+                };
+                let (ty, flags) = if let Some(idx) =
+                    self.sections.iter().position(|s| s.name == base)
+                {
+                    (self.sections[idx].ty, self.sections[idx].flags)
+                } else {
+                    (self.sections[self.cur].ty, self.sections[self.cur].flags)
+                };
+                let base_idx = self.get_or_create_section(&base, Some(ty), Some(flags), None);
+                let idx = if num == 0 {
+                    base_idx
+                } else {
+                    let idx = self.get_or_create_section(&target, Some(ty), Some(flags), None);
+                    if self.sections[idx].subsection_of.is_none() {
+                        self.sections[idx].subsection_of = Some(base_idx);
+                        self.sections[idx].subsection_num = num as u64;
+                    }
+                    idx
+                };
+                if self.cur != idx {
+                    self.prev = Some(self.cur);
+                    self.cur = idx;
+                }
+            }
             ".globl" | ".global" => {
                 for tok in split_symbol_list(rest) {
                     let s = self.sym_mut(&tok);
@@ -755,11 +1076,17 @@ impl Assembler {
             }
             ".type" => {
                 let args = split_args(rest)?;
-                if args.len() < 2 {
-                    return Err(self.err(".type requires symbol and type"));
-                }
-                let symname = args[0].trim();
-                let t = args[1].trim().trim_start_matches('@').trim_start_matches('%').to_ascii_lowercase();
+                let (symname, type_str): (String, String) = if args.len() >= 2 {
+                    (args[0].trim().to_string(), args[1].trim().to_string())
+                } else {
+                    let toks: Vec<&str> = rest.split_whitespace().collect();
+                    if toks.len() < 2 {
+                        return Err(self.err(".type requires symbol and type"));
+                    }
+                    (toks[0].to_string(), toks[1].to_string())
+                };
+                let symname = symname.as_str();
+                let t = type_str.trim_start_matches('@').trim_start_matches('%').to_ascii_lowercase();
                 let ty = match t.as_str() {
                     "function" => STT_FUNC,
                     "object" => STT_OBJECT,
@@ -883,7 +1210,7 @@ impl Assembler {
                 if args.is_empty() {
                     return Err(self.err(".org requires argument"));
                 }
-                let new_off = self.eval_directive_const(args[0].trim())?;
+                let new_off = self.eval_directive_org(args[0].trim())?;
                 if new_off < 0 {
                     return Err(self.err("negative .org"));
                 }
@@ -914,6 +1241,7 @@ impl Assembler {
                     self.sections[self.cur].emit_zero(n);
                 }
             }
+            ".insn" => self.dir_insn(rest)?,
             ".byte" | ".1byte" => self.dir_data(rest, 1)?,
             ".2byte" | ".half" | ".short" | ".hword" => self.dir_data(rest, 2)?,
             ".4byte" | ".word" | ".long" | ".int" => self.dir_data(rest, 4)?,
@@ -1054,7 +1382,51 @@ impl Assembler {
                 self.do_align(1u64 << n, None)?;
             }
             ".end" => {}
-            ".incbin" => return Err(self.err(".incbin not supported")),
+            ".incbin" => {
+                let args = split_args(rest)?;
+                if args.is_empty() {
+                    return Err(self.err(".incbin requires a file name"));
+                }
+                let mut path = unquote_trim(args[0].trim());
+                if path.is_empty() {
+                    return Err(self.err(".incbin requires a file name"));
+                }
+                // Try the path as written (relative to the compiler cwd), then
+                // relative to the source display path's directory.
+                let mut data = match std::fs::read(&path) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        if let Some(dir) = std::path::Path::new(&self.display).parent() {
+                            let alt = dir.join(&path);
+                            match std::fs::read(&alt) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    return Err(self.err(format!(".incbin cannot read '{}': {}", path, e)));
+                                }
+                            }
+                        } else {
+                            return Err(self.err(format!(".incbin cannot read '{}'", path)));
+                        }
+                    }
+                };
+                if args.len() > 1 && !args[1].trim().is_empty() {
+                    let skip = self.eval_directive_const(args[1].trim())?;
+                    if skip < 0 {
+                        return Err(self.err(".incbin negative skip"));
+                    }
+                    let skip = (skip as usize).min(data.len());
+                    data.drain(..skip);
+                }
+                if args.len() > 2 && !args[2].trim().is_empty() {
+                    let cnt = self.eval_directive_const(args[2].trim())?;
+                    if cnt < 0 {
+                        return Err(self.err(".incbin negative count"));
+                    }
+                    let cnt = (cnt as usize).min(data.len());
+                    data.truncate(cnt);
+                }
+                self.sections[self.cur].emit_bytes(&data)?;
+            }
             _ => {
                 // Some directives with arguments separated by spaces (e.g. .option)
                 return Err(self.err(format!("unknown directive '{}'", name)));
@@ -1169,6 +1541,62 @@ impl Assembler {
         Ok(())
     }
 
+    fn dir_insn(&mut self, rest: &str) -> Result<(), String> {
+        let t = rest.trim();
+        let (fmt, args_str) = match t.find(char::is_whitespace) {
+            Some(p) => (&t[..p], t[p..].trim()),
+            None => (t, ""),
+        };
+        let args = split_args(args_str)?;
+        let field = |this: &Self, s: &str| -> Result<u32, String> {
+            let v = this.eval_directive_const(s.trim())?;
+            Ok(v as u32)
+        };
+        let reg = |this: &Self, s: &str| -> Result<u32, String> {
+            let a = s.trim();
+            if let Some(x) = xreg(a) {
+                return Ok(x as u32);
+            }
+            if let Some(f) = freg(a) {
+                return Ok(f as u32);
+            }
+            let v = this.eval_directive_const(a)?;
+            if !(0..=31).contains(&v) {
+                return Err(this.err(format!("bad .insn register '{}'", a)));
+            }
+            Ok(v as u32)
+        };
+        let word = match fmt.to_ascii_lowercase().as_str() {
+            "r" => {
+                if args.len() != 6 {
+                    return Err(self.err(".insn r expects 6 operands"));
+                }
+                let op = field(self, &args[0])? & 0x7f;
+                let f3 = field(self, &args[1])? & 7;
+                let f7 = field(self, &args[2])? & 0x7f;
+                let rd = reg(self, &args[3])? & 31;
+                let rs1 = reg(self, &args[4])? & 31;
+                let rs2 = reg(self, &args[5])? & 31;
+                op | (rd << 7) | (f3 << 12) | (rs1 << 15) | (rs2 << 20) | (f7 << 25)
+            }
+            "i" => {
+                if args.len() != 5 {
+                    return Err(self.err(".insn i expects 5 operands"));
+                }
+                let op = field(self, &args[0])? & 0x7f;
+                let f3 = field(self, &args[1])? & 7;
+                let rd = reg(self, &args[2])? & 31;
+                let rs1 = reg(self, &args[3])? & 31;
+                let imm = field(self, &args[4])? & 0xfff;
+                op | (rd << 7) | (f3 << 12) | (rs1 << 15) | (imm << 20)
+            }
+            other => {
+                return Err(self.err(format!("unsupported .insn format '{}'", other)));
+            }
+        };
+        self.emit_word(word)
+    }
+
     fn dir_data(&mut self, rest: &str, size: usize) -> Result<(), String> {
         let args = split_args(rest)?;
         for arg in args {
@@ -1186,13 +1614,71 @@ impl Assembler {
                 continue;
             }
             // Try immediate evaluation; if it resolves to a constant (e.g., same-section
-            // label difference), write it now, else register a fixup.
+            // label difference), write it now, else register a fixup. Forward
+            // same-section label differences are resolved during finalization.
             let sec = self.cur;
-            match eval_expr(&expr, &self.symbols, sec, off)? {
+            let evaluated = eval_expr(&expr, &self.symbols, sec, off).unwrap_or(Target::Sym {
+                name: String::new(),
+                addend: 0,
+                loc: None,
+            });
+            match evaluated {
                 Target::Const(v) => {
                     self.write_data_value(v, size)?;
                 }
                 _ => {
+                    // Cross-section or unresolved symbol difference
+                    // `lhs - rhs`: emit paired ADD/SUB relocations (RISC-V
+                    // psABI), matching GNU as.
+                    let mut handled_pair = false;
+                    if let Expr::Bin('-', lhs, rhs) = &expr {
+                        if matches!(size, 1 | 2 | 4 | 8) {
+                            let lt = eval_expr(lhs, &self.symbols, sec, off);
+                            let rt = eval_expr(rhs, &self.symbols, sec, off);
+                            let split = |t: &Result<Target, String>| -> Option<(Expr, i64)> {
+                                match t {
+                                    Ok(Target::Sym { name, addend, .. }) if !name.is_empty() => {
+                                        Some((Expr::Sym(name.clone()), *addend))
+                                    }
+                                    Ok(Target::Loc { sec, off, addend }) => Some((
+                                        Expr::Sym(section_symbol_key(*sec)),
+                                        *off as i64 + *addend,
+                                    )),
+                                    _ => None,
+                                }
+                            };
+                            if let (Some((lhs_sym, lhs_off)), Some((rhs_sym, rhs_off))) =
+                                (split(&lt), split(&rt))
+                            {
+                                // GNU as keeps symbol-difference SUB relocations at
+                                // addend zero (folding any subtrahend offset into a local
+                                // label or the ADD addend). GNU ld does not apply a
+                                // SUB addend with the same sign as an ADD addend, so put
+                                // the offset difference on the ADD side.
+                                let add_expr = if lhs_off == rhs_off {
+                                    lhs_sym
+                                } else {
+                                    Expr::Bin(
+                                        '+',
+                                        Box::new(lhs_sym),
+                                        Box::new(Expr::Const(lhs_off.wrapping_sub(rhs_off))),
+                                    )
+                                };
+                                self.sections[sec].emit_zero(size as u64);
+                                self.add_fixup(FixKind::DataAdd(size as u8), add_expr, off, sec, off);
+                                self.add_fixup(FixKind::DataSub(size as u8), rhs_sym, off, sec, off);
+                                handled_pair = true;
+                            }
+                        }
+                    }
+                    if handled_pair {
+                        continue;
+                    }
+                    if size == 1 || size == 2 {
+                        self.sections[sec].emit_zero(size as u64);
+                        self.add_fixup(FixKind::DataSmall(size as u8), expr, off, sec, off);
+                        continue;
+                    }
                     if size != 4 && size != 8 {
                         return Err(self.err(format!(
                             "unsupported relocation in {}-byte data directive",
@@ -1274,23 +1760,112 @@ fn strip_directive<'a>(line: &'a str, dir: &str) -> Option<&'a str> {
     None
 }
 
+fn unquote_macro_arg(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 fn parse_macro_header(rest: &str) -> Result<(String, Vec<(String, Option<String>)>), String> {
-    let args = split_args(rest)?;
-    if args.is_empty() {
+    let t = rest.trim();
+    if t.is_empty() {
         return Err(".macro requires a name".to_string());
     }
-    let name = args[0].trim().to_string();
-    let mut params = Vec::new();
-    for a in &args[1..] {
-        let a = a.trim();
-        if a.is_empty() {
+    let end = t
+        .find(|c: char| c.is_whitespace() || c == ',')
+        .unwrap_or(t.len());
+    let name = t[..end].trim().to_string();
+    if name.is_empty() {
+        return Err(".macro requires a name".to_string());
+    }
+    let p = t[end..].trim_start();
+    // Tokenize on top-level commas/whitespace, preserving quoted strings and
+    // parenthesised expressions. Then re-join `name = default` sequences.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let bytes = p.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            cur.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                cur.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
             continue;
         }
-        if let Some(eq) = a.find('=') {
-            params.push((a[..eq].trim().to_string(), Some(a[eq + 1..].trim().to_string())));
-        } else {
-            params.push((a.to_string(), None));
+        match b {
+            b'"' => {
+                in_str = true;
+                cur.push('"');
+            }
+            b'(' => {
+                depth += 1;
+                cur.push('(');
+            }
+            b')' => {
+                depth -= 1;
+                cur.push(')');
+            }
+            b',' | b' ' | b'\t' | b'\r' | b'\n' if depth == 0 => {
+                if !cur.trim().is_empty() {
+                    toks.push(cur.trim().to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(b as char),
         }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        toks.push(cur.trim().to_string());
+    }
+    let mut params: Vec<(String, Option<String>)> = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = toks[i].clone();
+        if tok == "=" {
+            // `name = default`
+            if let Some(last) = params.last_mut() {
+                let d = toks.get(i + 1).cloned().unwrap_or_default();
+                last.1 = Some(d);
+            }
+            i += 2;
+            continue;
+        }
+        if i + 1 < toks.len() && toks[i + 1] == "=" {
+            let d = toks.get(i + 2).cloned().unwrap_or_default();
+            params.push((tok, Some(d)));
+            i += 3;
+            continue;
+        }
+        if let Some(eq) = tok.find('=') {
+            let lhs = tok[..eq].trim();
+            let rhs = tok[eq + 1..].trim();
+            if !lhs.is_empty() {
+                if rhs.is_empty() && i + 1 < toks.len() {
+                    params.push((lhs.to_string(), Some(toks[i + 1].clone())));
+                    i += 2;
+                    continue;
+                }
+                params.push((lhs.to_string(), Some(rhs.to_string())));
+                i += 1;
+                continue;
+            }
+        }
+        params.push((tok, None));
+        i += 1;
     }
     Ok((name, params))
 }
@@ -1376,6 +1951,101 @@ fn strip_comments(line: &str, in_block: &mut bool) -> String {
         i += 1;
     }
     out
+}
+
+/// Split GNU-as macro invocation arguments: both commas and whitespace are
+/// separators at top level, while quoted strings and parenthesised expressions
+/// stay together. An empty slot between commas is preserved.
+fn split_macro_args(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut had_comma = false;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            cur.push(b as char);
+            if b == b'\\' && idx + 1 < bytes.len() {
+                cur.push(bytes[idx + 1] as char);
+                idx += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                cur.push('"');
+            }
+            b'(' | b'[' => {
+                depth += 1;
+                cur.push(b as char);
+            }
+            b')' | b']' => {
+                depth -= 1;
+                cur.push(b as char);
+            }
+            b',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+                had_comma = true;
+                idx += 1;
+                // Skip whitespace following a comma.
+                while idx < bytes.len() && (bytes[idx] as char).is_whitespace() {
+                    idx += 1;
+                }
+                continue;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' if depth == 0 => {
+                if !cur.trim().is_empty() {
+                    // GNU as keeps an argument together across whitespace
+                    // when the next token starts with a binary operator
+                    // (e.g. `((12) << 16) | 34`, `889f - 888f`).
+                    let mut j = idx + 1;
+                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                        j += 1;
+                    }
+                    let next_is_op = j < bytes.len()
+                        && matches!(
+                            bytes[j],
+                            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^'
+                                | b'<' | b'>' | b'=' | b'!' | b'~'
+                        );
+                    let cur_trim = cur.trim_end();
+                    let cur_ends_op = cur_trim
+                        .chars()
+                        .last()
+                        .map_or(false, |c| {
+                            matches!(
+                                c,
+                                '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>'
+                                    | '=' | '!' | '~'
+                            )
+                        });
+                    if next_is_op || cur_ends_op {
+                        idx = j;
+                        continue;
+                    }
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                    had_comma = false;
+                }
+            }
+            _ => cur.push(b as char),
+        }
+        idx += 1;
+    }
+    if !cur.trim().is_empty() || had_comma {
+        out.push(cur.trim().to_string());
+    }
+    Ok(out)
 }
 
 /// Split comma-separated arguments at top level, respecting parentheses and strings.
@@ -2162,6 +2832,70 @@ impl Assembler {
                         }
                     }
                 }
+                FixKind::DataSmall(sz) => {
+                    let size = *sz as usize;
+                    match &target {
+                        Target::Const(v) => {
+                            let o = f.off as usize;
+                            if o + size <= self.sections[f.sec].data.len() {
+                                let u = *v as u64;
+                                for k in 0..size {
+                                    self.sections[f.sec].data[o + k] = ((u >> (8 * k)) & 0xff) as u8;
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(self.err(format!(
+                                "unresolved symbol in {}-byte data directive",
+                                size
+                            )));
+                        }
+                    }
+                }
+                FixKind::DataAdd(sz) | FixKind::DataSub(sz) => {
+                    let size = *sz as usize;
+                    let is_add = matches!(f.kind, FixKind::DataAdd(_));
+                    let ty = match (size, is_add) {
+                        (1, true) => 33,  // R_RISCV_ADD8
+                        (2, true) => 34,  // R_RISCV_ADD16
+                        (4, true) => 35,  // R_RISCV_ADD32
+                        (8, true) => 36,  // R_RISCV_ADD64
+                        (1, false) => 37, // R_RISCV_SUB8
+                        (2, false) => 38, // R_RISCV_SUB16
+                        (4, false) => 39, // R_RISCV_SUB32
+                        _ => 40,          // R_RISCV_SUB64
+                    };
+                    match &target {
+                        Target::Sym { name, addend, .. } => prelocs.push(PendingReloc {
+                            section: f.sec,
+                            offset: f.off,
+                            ty,
+                            sym_name: name.clone(),
+                            addend: *addend,
+                        }),
+                        Target::Loc { sec, off, addend } => prelocs.push(PendingReloc {
+                            section: f.sec,
+                            offset: f.off,
+                            ty,
+                            sym_name: section_symbol_key(*sec),
+                            addend: *off as i64 + *addend,
+                        }),
+                        Target::Const(v) => {
+                            let o = f.off as usize;
+                            if o + size <= self.sections[f.sec].data.len() {
+                                let mut cur: i64 = 0;
+                                for k in 0..size {
+                                    cur |= (self.sections[f.sec].data[o + k] as i64) << (8 * k);
+                                }
+                                let nv = if is_add { cur.wrapping_add(*v) } else { cur.wrapping_sub(*v) };
+                                let u = nv as u64;
+                                for k in 0..size {
+                                    self.sections[f.sec].data[o + k] = ((u >> (8 * k)) & 0xff) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
                 FixKind::Hi20 | FixKind::Lo12I | FixKind::Lo12S => {
                     let absref = abs_sym_expr_ref(&f.expr, &self.symbols);
                     match &target {
@@ -2408,6 +3142,108 @@ impl Assembler {
                         }
                     }
                 }
+                FixKind::CBranch => {
+                    let o = f.off as usize;
+                    let old = u16::from_le_bytes(self.sections[f.sec].data[o..o + 2].try_into().unwrap());
+                    let local_delta = match &target {
+                        Target::Sym { name, addend, loc: Some((sec, off)) }
+                            if *sec == f.sec && name.starts_with(".L") =>
+                        {
+                            Some(*off as i64 + *addend - f.pc_off as i64)
+                        }
+                        Target::Loc { sec, off, addend } if *sec == f.sec => {
+                            Some(*off as i64 + *addend - f.pc_off as i64)
+                        }
+                        _ => None,
+                    };
+                    if let Some(delta) = local_delta {
+                        if delta % 2 != 0 || !(-256..=254).contains(&delta) {
+                            return Err(self.err(format!("compressed branch out of range (offset {})", delta)));
+                        }
+                        let w = (old & !0x1c7c) | c_branch_imm(delta as i32);
+                        if self.sections[f.sec].ty != SHT_NOBITS {
+                            self.sections[f.sec].data[o..o + 2].copy_from_slice(&w.to_le_bytes());
+                        }
+                    } else {
+                        match &target {
+                            Target::Sym { name, addend, .. } => prelocs.push(PendingReloc {
+                                section: f.sec,
+                                offset: f.off,
+                                ty: 44,
+                                sym_name: name.clone(),
+                                addend: *addend,
+                            }),
+                            Target::Loc { sec, off, addend } => prelocs.push(PendingReloc {
+                                section: f.sec,
+                                offset: f.off,
+                                ty: 44,
+                                sym_name: section_symbol_key(*sec),
+                                addend: *off as i64 + *addend,
+                            }),
+                            Target::Const(v) => {
+                                let delta = *v;
+                                if delta % 2 != 0 || !(-256..=254).contains(&delta) {
+                                    return Err(self.err(format!("compressed branch out of range (offset {})", delta)));
+                                }
+                                let w = (old & !0x1c7c) | c_branch_imm(delta as i32);
+                                if self.sections[f.sec].ty != SHT_NOBITS {
+                                    self.sections[f.sec].data[o..o + 2].copy_from_slice(&w.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
+                FixKind::CJ => {
+                    let o = f.off as usize;
+                    let old = u16::from_le_bytes(self.sections[f.sec].data[o..o + 2].try_into().unwrap());
+                    let local_delta = match &target {
+                        Target::Sym { name, addend, loc: Some((sec, off)) }
+                            if *sec == f.sec && name.starts_with(".L") =>
+                        {
+                            Some(*off as i64 + *addend - f.pc_off as i64)
+                        }
+                        Target::Loc { sec, off, addend } if *sec == f.sec => {
+                            Some(*off as i64 + *addend - f.pc_off as i64)
+                        }
+                        _ => None,
+                    };
+                    if let Some(delta) = local_delta {
+                        if delta % 2 != 0 || !(-2048..=2046).contains(&delta) {
+                            return Err(self.err(format!("compressed jump out of range (offset {})", delta)));
+                        }
+                        let w = (old & !0x1ffc) | c_jump_imm(delta as i32);
+                        if self.sections[f.sec].ty != SHT_NOBITS {
+                            self.sections[f.sec].data[o..o + 2].copy_from_slice(&w.to_le_bytes());
+                        }
+                    } else {
+                        match &target {
+                            Target::Sym { name, addend, .. } => prelocs.push(PendingReloc {
+                                section: f.sec,
+                                offset: f.off,
+                                ty: 45,
+                                sym_name: name.clone(),
+                                addend: *addend,
+                            }),
+                            Target::Loc { sec, off, addend } => prelocs.push(PendingReloc {
+                                section: f.sec,
+                                offset: f.off,
+                                ty: 45,
+                                sym_name: section_symbol_key(*sec),
+                                addend: *off as i64 + *addend,
+                            }),
+                            Target::Const(v) => {
+                                let delta = *v;
+                                if delta % 2 != 0 || !(-2048..=2046).contains(&delta) {
+                                    return Err(self.err(format!("compressed jump out of range (offset {})", delta)));
+                                }
+                                let w = (old & !0x1ffc) | c_jump_imm(delta as i32);
+                                if self.sections[f.sec].ty != SHT_NOBITS {
+                                    self.sections[f.sec].data[o..o + 2].copy_from_slice(&w.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                }
                 FixKind::CallPlt => match &target {
                     Target::Sym { name, addend, .. } => prelocs.push(PendingReloc {
                         section: f.sec,
@@ -2438,6 +3274,96 @@ impl Assembler {
                     for (k, w) in words.iter().enumerate() {
                         self.sections[f.sec].data[o + k * 4..o + k * 4 + 4]
                             .copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Merge `.subsection N` streams into their base ELF sections. GNU as
+        // emits one section per base name with subsection 0 content first and
+        // higher subsections appended in numeric order; labels, section keys,
+        // and relocations must be rebased accordingly.
+        {
+            let old_n = self.sections.len();
+            let mut new_sections: Vec<Section> = Vec::new();
+            let mut sec_map: Vec<usize> = vec![0; old_n];
+            let mut sec_delta: Vec<i64> = vec![0; old_n];
+            for i in 0..old_n {
+                if self.sections[i].subsection_of.is_some() {
+                    continue;
+                }
+                let ni = new_sections.len();
+                sec_map[i] = ni;
+                sec_delta[i] = 0;
+                let mut merged = self.sections[i].clone();
+                merged.subsection_of = None;
+                merged.subsection_num = 0;
+                let mut subs: Vec<usize> = (0..old_n)
+                    .filter(|&j| self.sections[j].subsection_of == Some(i))
+                    .collect();
+                subs.sort_by_key(|&j| (self.sections[j].subsection_num, j));
+                for j in subs {
+                    let delta = merged.pos();
+                    let sub = &self.sections[j];
+                    if merged.ty == SHT_NOBITS && sub.ty == SHT_NOBITS {
+                        merged.nobits_size += sub.nobits_size;
+                    } else if sub.ty == SHT_NOBITS {
+                        merged.data.resize(merged.data.len() + sub.nobits_size as usize, 0);
+                    } else {
+                        if merged.ty == SHT_NOBITS {
+                            merged.ty = SHT_PROGBITS;
+                            if merged.nobits_size > 0 {
+                                merged.data.resize(merged.nobits_size as usize, 0);
+                            }
+                        }
+                        merged.data.extend_from_slice(&sub.data);
+                    }
+                    merged.align = merged.align.max(sub.align);
+                    sec_map[j] = ni;
+                    sec_delta[j] = delta as i64;
+                }
+                new_sections.push(merged);
+            }
+            self.sections = new_sections;
+            for sym in self.symbols.values_mut() {
+                if let Some((sec, off)) = &mut sym.loc {
+                    let old = *sec;
+                    if old < sec_map.len() {
+                        let d = sec_delta[old];
+                        *sec = sec_map[old];
+                        *off = (*off as i64 + d) as u64;
+                    }
+                }
+                if let Some(e) = &mut sym.set_expr {
+                    let old = e.1;
+                    if old < sec_map.len() {
+                        let d = sec_delta[old];
+                        e.1 = sec_map[old];
+                        e.2 = (e.2 as i64 + d) as u64;
+                    }
+                }
+                if let Some(e) = &mut sym.size_expr {
+                    let old = e.1;
+                    if old < sec_map.len() {
+                        let d = sec_delta[old];
+                        e.1 = sec_map[old];
+                        e.2 = (e.2 as i64 + d) as u64;
+                    }
+                }
+            }
+            for p in &mut prelocs {
+                let old = p.section;
+                if old < sec_map.len() {
+                    let d = sec_delta[old];
+                    p.section = sec_map[old];
+                    p.offset = (p.offset as i64 + d) as u64;
+                }
+                if let Some(rest) = p.sym_name.strip_prefix('\x01') {
+                    if let Ok(oldsec) = rest.parse::<usize>() {
+                        if oldsec < sec_map.len() {
+                            let newsec = sec_map[oldsec];
+                            p.sym_name = format!("\x01{}", newsec);
+                            p.addend += sec_delta[oldsec];
+                        }
                     }
                 }
             }
@@ -2593,6 +3519,116 @@ impl Assembler {
 
 pub(super) fn section_symbol_key(sec: usize) -> String {
     format!("\x01{}", sec)
+}
+
+fn matching_outer_parens(s: &str) -> bool {
+    let mut depth = 0i32;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 && i + 1 != s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn find_top_op(s: &str, op: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let ob = op.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + ob.len() <= bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + ob.len()] == ob {
+            // avoid matching '<' inside '<<', '>' inside '>>', '&' inside '&&' etc.
+            if ob.len() == 1 && i + 1 < bytes.len() && bytes[i + 1] == ob[0] {
+                i += 1;
+                continue;
+            }
+            if ob.len() == 1 && i > 0 && bytes[i - 1] == ob[0] {
+                i += 1;
+                continue;
+            }
+            // '==' must not match the second '=' of '!=' etc.
+            if op == "==" && i > 0 && matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=') {
+                i += 1;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn c_branch_imm(delta: i32) -> u16 {
+    let u = delta as u32;
+    ((((u >> 8) & 1) << 12)
+        | (((u >> 3) & 3) << 10)
+        | (((u >> 6) & 3) << 5)
+        | (((u >> 1) & 3) << 3)
+        | (((u >> 5) & 1) << 2)) as u16
+}
+
+fn c_jump_imm(delta: i32) -> u16 {
+    let u = delta as u32;
+    ((((u >> 11) & 1) << 12)
+        | (((u >> 4) & 1) << 11)
+        | (((u >> 8) & 3) << 9)
+        | (((u >> 10) & 1) << 8)
+        | (((u >> 6) & 1) << 7)
+        | (((u >> 7) & 1) << 6)
+        | (((u >> 1) & 7) << 3)
+        | (((u >> 5) & 1) << 2)) as u16
+}
+
+/// Split a source line at top-level semicolons, honoring quoted strings.
+fn split_semicolons(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            cur.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                cur.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                cur.push('"');
+            }
+            b';' => {
+                out.push(cur.clone());
+                cur.clear();
+            }
+            _ => cur.push(b as char),
+        }
+        i += 1;
+    }
+    out.push(cur);
+    out
 }
 
 fn collect_refs(e: &Expr, f: &mut impl FnMut(&str)) {
@@ -2804,6 +3840,35 @@ mod tests {
         let mysec = elf.sections.iter().find(|s| s.name == ".mysec").unwrap();
         assert_eq!(mysec.data.len(), 4);
         assert_eq!(mysec.data, 16u32.to_le_bytes()); // loc - gvar resolved
+    }
+
+    #[test]
+    fn cross_section_symbol_difference_keeps_sub_addend_zero() {
+        let bytes = asm(
+            "\t.text\n\
+             886:\n\
+             \tnop\n\
+             \t.section .alternative,\"a\"\n\
+             \t.4byte 886b - .\n\
+             \t.4byte 886b - .\n",
+        );
+        let elf = parse_elf(&bytes).unwrap();
+        let alt_sec = elf
+            .sections
+            .iter()
+            .position(|s| s.name == ".alternative")
+            .unwrap();
+        let mut rels: Vec<(u64, u32, i64)> = elf
+            .relocs
+            .iter()
+            .filter(|r| r.section == alt_sec)
+            .map(|r| (r.offset, r.ty, r.addend))
+            .collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec![(0, 35, 0), (0, 39, 0), (4, 35, -4), (4, 39, 0)]
+        );
     }
 
     #[test]
