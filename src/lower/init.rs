@@ -314,14 +314,16 @@ impl<'a> Lowerer<'a> {
             }
             TypeKind::Union(id) => {
                 let fields = self.structs().structs.get(*id as usize).map(|s| s.fields.clone()).unwrap_or_default();
+                let mut positional_done = false;
                 for item in items {
                     if !item.path.is_empty() {
                         let steps = designator_steps(&item.path);
                         self.store_at_path(addr, ty, &steps, &item.value, span);
-                        break;
-                    } else if let Some(f0) = fields.first() {
-                        self.init_store(addr, &f0.ty, &item.value, span);
-                        break;
+                    } else if !positional_done {
+                        if let Some(f0) = fields.first() {
+                            self.init_store(addr, &f0.ty, &item.value, span);
+                        }
+                        positional_done = true;
                     }
                 }
             }
@@ -1316,41 +1318,48 @@ impl<'a> Lowerer<'a> {
                 IrConst::Bytes(buf)
             }
             Initializer::List(items) => {
-                // designated?
-                let mut result: Option<IrConst> = None;
+                let mut node = self.zero_for(ty);
+                let mut active_top: Option<usize> = None;
+                let mut saw_designator = false;
+                let mut positional_done = false;
                 for it in items {
                     if !it.path.is_empty() {
+                        saw_designator = true;
                         let steps = designator_steps(&it.path);
-                        // Build a Struct form first so relocation-bearing values
-                        // (function/global addresses) survive set_path_into; a
-                        // Bytes buffer would silently turn them into zeros.
-                        let mut snode = self.zero_for(ty);
-                        self.set_path_into(&mut snode, ty, &steps, &it.value);
-                        if contains_global(&snode) {
-                            result = Some(snode);
-                        } else {
-                            result = Some(IrConst::Bytes(self.const_to_bytes(ty, &snode)));
+                        let top = match steps.first() {
+                            Some(Step::FieldName(name)) => {
+                                struct_field_info(ty, name, self.structs()).map(|(_, p)| p[0])
+                            }
+                            Some(Step::FieldIdx(i)) => Some(*i),
+                            _ => None,
+                        };
+                        // A designator for a different top-level union member
+                        // replaces the previously initialized member; multiple
+                        // designators into the same member's nested fields merge.
+                        if active_top.is_some() && active_top != top {
+                            node = self.zero_for(ty);
                         }
-                        break;
+                        active_top = top;
+                        self.set_path_into(&mut node, ty, &steps, &it.value);
+                    } else if !positional_done && !saw_designator {
+                        if let Some(f0) = fields.first() {
+                            let c = self.init_to_const(&f0.ty, &it.value);
+                            if let IrConst::Struct(mut vals) = node {
+                                if !vals.is_empty() {
+                                    vals[0] = c;
+                                }
+                                node = IrConst::Struct(vals);
+                            }
+                        }
+                        active_top = Some(0);
+                        positional_done = true;
                     }
                 }
-                if let Some(r) = result {
-                    return r;
-                }
-                if let Some(first) = items.first() {
-                    let f0 = fields.first().map(|f| f.ty.clone()).unwrap_or_else(|| Type::int(32, true));
-                    let c = self.init_to_const(&f0, &first.value);
-                    if contains_global(&c) {
-                        let mut vals: Vec<IrConst> = fields.iter().map(|f| self.zero_for(&f.ty)).collect();
-                        if !vals.is_empty() {
-                            vals[0] = c;
-                        }
-                        return IrConst::Struct(vals);
+                if saw_designator || positional_done {
+                    if contains_global(&node) {
+                        return node;
                     }
-                    let mut buf = vec![0u8; size];
-                    let b = self.const_to_bytes(&f0, &c);
-                    pack_into(&mut buf, 0, &b);
-                    return IrConst::Bytes(buf);
+                    return IrConst::Bytes(self.const_to_bytes(ty, &node));
                 }
                 IrConst::Bytes(vec![0u8; size])
             }

@@ -873,3 +873,67 @@ fn address_constant_ternary_and_comparisons_fold_in_static_inits() {
         .unwrap_or_else(|| panic!("missing local static p; globals={:?}", m.globals.iter().map(|g| &g.name).collect::<Vec<_>>()));
     assert_eq!(local.init, Some(IrConst::Global("foo".to_string(), 0)));
 }
+
+#[test]
+fn union_designated_initializers_keep_all_anonymous_struct_fields() {
+    let m = lower_src(
+        "typedef unsigned __int128 u128;\n\
+         typedef union {\n\
+           struct { void *freelist; unsigned long counter; };\n\
+           u128 full;\n\
+         } freelist_aba_t;\n\
+         extern int sym;\n\
+         freelist_aba_t g_vals = { .freelist = 0, .counter = 0x1122334455667788UL };\n\
+         freelist_aba_t g_reloc = { .freelist = &sym, .counter = 7 };\n\
+         unsigned long f(void *fl, unsigned long c) {\n\
+           freelist_aba_t old = { .freelist = fl, .counter = c };\n\
+           freelist_aba_t new = { .freelist = (void *)0, .counter = c + 1 };\n\
+           return (unsigned long)(old.counter == c) | ((unsigned long)(new.counter == c + 1) << 8);\n\
+         }\n",
+        false,
+    );
+    let g_vals = m.globals.iter().find(|g| g.name == "g_vals").unwrap();
+    match g_vals.init.as_ref().unwrap() {
+        IrConst::Bytes(bytes) => {
+            assert_eq!(bytes.len(), 16, "unexpected union init bytes: {bytes:?}");
+            assert_eq!(
+                &bytes[8..16],
+                &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+                "counter field was dropped: {bytes:?}"
+            );
+        }
+        other => panic!("expected byte init for g_vals, got {other:?}"),
+    }
+    let g_reloc = m.globals.iter().find(|g| g.name == "g_reloc").unwrap();
+    match g_reloc.init.as_ref().unwrap() {
+        IrConst::Struct(vals) => match &vals[0] {
+            IrConst::Struct(inner) => {
+                assert_eq!(inner[0], IrConst::Global("sym".to_string(), 0));
+                assert_eq!(inner[1], IrConst::Int(7));
+            }
+            other => panic!("expected anonymous struct field 0, got {other:?}"),
+        },
+        other => panic!("expected struct init for g_reloc, got {other:?}"),
+    }
+    let f = cleanup_function(&m, "f");
+    let mut counter_stores = 0usize;
+    for b in &f.blocks {
+        for ins in &b.instrs {
+            if let InstrKind::Store { ptr, val } = &ins.kind {
+                let is_off8 = match value_kind(&m, *ptr) {
+                    Some(InstrKind::PtrAdd(_, off)) => {
+                        matches!(value_kind(&m, *off), Some(InstrKind::ConstInt(8)))
+                    }
+                    _ => false,
+                };
+                if is_off8 && !matches!(value_kind(&m, *val), Some(InstrKind::ConstInt(0))) {
+                    counter_stores += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        counter_stores >= 2,
+        "expected non-zero counter stores for old and new, got {counter_stores}"
+    );
+}
