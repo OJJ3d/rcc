@@ -1249,6 +1249,12 @@ fn handle_m(
         d.no_sse = true;
         return Ok(());
     }
+    if name == "general-regs-only" {
+        // Kernel AArch64 builds pass -mgeneral-regs-only (and GCC x86
+        // accepts the same switch): no SIMD/floating-point register use.
+        d.no_sse = true;
+        return Ok(());
+    }
     if let Some(rest) = name.strip_prefix("no-") {
         let _ = rest;
         return Ok(());

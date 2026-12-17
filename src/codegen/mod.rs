@@ -97,7 +97,8 @@ pub struct CodeGenOpts {
     /// Accepted from driver options; frame layout is red-zone-free on both modes.
     #[allow(dead_code)]
     pub no_red_zone: bool,
-    /// `-mno-sse`/`-mno-sse2`: avoid emitting SSE register saves/uses.
+    /// `-mno-sse`/`-mno-sse2`/`-mgeneral-regs-only`: avoid emitting SIMD
+    /// register saves/uses.
     pub no_sse: bool,
     pub function_sections: bool,
     pub data_sections: bool,

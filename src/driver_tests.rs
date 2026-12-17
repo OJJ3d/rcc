@@ -89,6 +89,39 @@ fn parse_args_selects_target_with_m32_and_m64() {
 }
 
 #[test]
+fn parse_args_maps_general_regs_only_to_no_sse() {
+    let a64 = parse_args(
+        &["rcc".to_string(), "-mgeneral-regs-only".to_string(), "x.c".to_string()],
+        Arch::Aarch64,
+    )
+    .unwrap();
+    assert!(a64.no_sse, "-mgeneral-regs-only must set CodeGenOpts::no_sse");
+
+    let default_a64 = parse_args(&["rcc".to_string(), "x.c".to_string()], Arch::Aarch64).unwrap();
+    assert!(!default_a64.no_sse);
+
+    // x86 -mno-sse behavior and ordering with -msse stay intact.
+    let x86_no = parse_args(
+        &["rcc".to_string(), "-mno-sse".to_string(), "x.c".to_string()],
+        Arch::X86_64,
+    )
+    .unwrap();
+    assert!(x86_no.no_sse);
+    let x86_reenabled = parse_args(
+        &["rcc".to_string(), "-mno-sse".to_string(), "-msse".to_string(), "x.c".to_string()],
+        Arch::X86_64,
+    )
+    .unwrap();
+    assert!(!x86_reenabled.no_sse);
+    let x86_general = parse_args(
+        &["rcc".to_string(), "-mgeneral-regs-only".to_string(), "x.c".to_string()],
+        Arch::X86_64,
+    )
+    .unwrap();
+    assert!(x86_general.no_sse);
+}
+
+#[test]
 fn predefined_macros_match_x86_64_defaults() {
     let d = parse_args(&["rcc".to_string(), "x.c".to_string()], Arch::X86_64).unwrap();
     let (macros, warnings) = build_predefined(&d, &TargetInfo::x86_64_linux());
