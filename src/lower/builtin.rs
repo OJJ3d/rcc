@@ -1079,6 +1079,16 @@ impl<'a> Lowerer<'a> {
 
     // ---------- inline asm ----------
 
+    fn asm_mem_constraint_char(arch: crate::target::Arch, ch: char) -> bool {
+        match ch {
+            'm' | 'o' | 'V' | 's' => true,
+            // On AArch64, "Q" is a memory operand with a single-register
+            // address. On x86 "Q" is a register class, so keep it target-gated.
+            'Q' => arch == crate::target::Arch::Aarch64,
+            _ => false,
+        }
+    }
+
     pub(super) fn eval_asm(&mut self, e: &Expr, span: Span) -> (ValueId, Type) {
         let (volatile_, goto_, template, outputs, inputs, clobbers, labels) = match &e.kind {
             ExprKind::Asm { volatile_, goto_, template, outputs, inputs, clobbers, labels } => {
@@ -1086,6 +1096,7 @@ impl<'a> Lowerer<'a> {
             }
             _ => unreachable!(),
         };
+        let arch = self.opts.arch;
         // evaluate inputs (address for memory constraints, value otherwise)
         let mut input_entries: Vec<(String, Option<String>, ValueId)> = Vec::new();
         for inp in inputs.iter() {
@@ -1094,7 +1105,7 @@ impl<'a> Lowerer<'a> {
             // (specific/float/xmm/gp before memory). A multi-alternative
             // constraint like "rm" therefore becomes a register operand and
             // needs the value, not the lvalue's address.
-            let has_mem = c.chars().any(|ch| matches!(ch, 'm' | 'o' | 'V' | 's'));
+            let has_mem = c.chars().any(|ch| Self::asm_mem_constraint_char(arch, ch));
             let has_other_class = c.chars().any(|ch| matches!(ch,
                 'a' | 'b' | 'c' | 'd' | 'S' | 'D'
                 | 'f' | 't' | 'u'
@@ -1108,7 +1119,13 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.eval_expr(&inp.expr).0
             };
-            input_entries.push((inp.constraint.clone(), inp.name.clone(), v));
+            // Make memory operands explicitly carry 'm' in the IR, matching
+            // output constraints and letting backends classify them uniformly.
+            let mut cons = inp.constraint.clone();
+            if wants_addr && !cons.contains('m') {
+                cons.push('m');
+            }
+            input_entries.push((cons, inp.name.clone(), v));
         }
         // output lvalues and temps
         let mut out_addrs: Vec<ValueId> = Vec::new();
@@ -1118,13 +1135,14 @@ impl<'a> Lowerer<'a> {
         for out in outputs.iter() {
             let oty = self.type_of_expr(&out.expr);
             let lv = self.eval_lvalue(&out.expr);
-            // Pure memory outputs ("=m" etc.) address the lvalue directly,
-            // like GCC: no temp copy-back (an empty asm must leave the
-            // variable untouched, not overwrite it with temp garbage).
-            let pure_mem = out.constraint.chars().all(|c| matches!(c, 'm' | 'o' | 'V' | 's' | '=' | '&' | '+'))
-                && out.constraint.chars().any(|c| c == 'm' || c == 'o' || c == 'V');
+            // Pure memory outputs ("=m", "=Q", "+o", ...) address the lvalue
+            // directly, like GCC: no temp copy-back (an empty asm must leave
+            // the variable untouched, not overwrite it with temp garbage).
+            let pure_mem = out.constraint.chars().all(|c| {
+                matches!(c, '=' | '&' | '+' | '%' | '*' | '?') || Self::asm_mem_constraint_char(arch, c)
+            }) && out.constraint.chars().any(|c| Self::asm_mem_constraint_char(arch, c));
             let tmp = if pure_mem { lv.addr } else { self.alloca_temp(&oty, span) };
-            if out.constraint.contains('+') {
+            if out.constraint.contains('+') && tmp != lv.addr {
                 let (cur, _) = self.load_lvalue(&lv, span);
                 self.store_val(tmp, cur, &oty, span);
             }

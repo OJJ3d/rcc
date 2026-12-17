@@ -26,6 +26,22 @@ fn lower_src(src: &str, common: bool) -> IrModule {
     .expect("lower")
 }
 
+fn lower_src_arch(src: &str, model: DataModel, arch: Arch) -> IrModule {
+    let mut map = SourceMap::new();
+    let pres = preprocess_stdin(src, &mut map, &PreprocOpts::default()).expect("preprocess");
+    let tu = parse(pres.tokens, &map, &model, ParseOpts { freestanding: false, arch }).expect("parse");
+    lower(&tu, &map, &model, LowerOpts { pic: false, freestanding: false, common: false, arch }).expect("lower")
+}
+
+fn value_ty<'a>(m: &'a IrModule, id: crate::ir::ValueId) -> Option<&'a Type> {
+    m.functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instrs.iter())
+        .find(|i| i.id == id)
+        .map(|i| &i.ty)
+}
+
 fn kinds(m: &IrModule) -> Vec<&InstrKind> {
     m.functions
         .iter()
@@ -203,6 +219,92 @@ fn noreturn_function_pointer_typedef() {
     let f = noreturn_func(&ir, "call_stop");
     assert!(noreturn_has_call(f));
     assert!(!noreturn_has_ret(f), "call through noreturn function pointer typedef must not fall through");
+}
+
+#[test]
+fn inline_asm_memory_constraints_pass_addresses() {
+    // AArch64 "Q" is a memory operand: the IR input is the lvalue address
+    // (pointer typed), never a Load of the pointee value.
+    let m = lower_src_arch(
+        "typedef unsigned int u32;\n\
+         void st(u32 *p, u32 v) { u32 *q = p; asm volatile(\"stlr %w1, %0\" : : \"Q\"(*q), \"rZ\"(v) : \"memory\"); }",
+        DataModel::aarch64(),
+        Arch::Aarch64,
+    );
+    let inputs = m.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .find_map(|i| match &i.kind {
+            InstrKind::InlineAsm { inputs, .. } => Some(inputs.clone()),
+            _ => None,
+        })
+        .expect("inline asm");
+    let (_, _, qv) = inputs.iter().find(|x| x.0.contains('Q')).expect("Q input");
+    let qty = value_ty(&m, *qv).expect("Q input definition");
+    assert!(qty.is_pointer(), "Q operand must be an address, got {:?}", qty);
+
+    // x86 "Q" is a register class, so it still receives the value.
+    let mx = lower_src_arch(
+        "int f(int x) { asm volatile(\"\" : : \"Q\"(x)); return x; }",
+        DataModel::x86_64(),
+        Arch::X86_64,
+    );
+    let xinputs = mx.functions[0]
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .find_map(|i| match &i.kind {
+            InstrKind::InlineAsm { inputs, .. } => Some(inputs.clone()),
+            _ => None,
+        })
+        .expect("inline asm");
+    let (_, _, xv) = xinputs.iter().find(|x| x.0.contains('Q')).expect("Q input");
+    let xty = value_ty(&mx, *xv).expect("x86 Q input definition");
+    assert!(!xty.is_pointer(), "x86 Q is a register value, got {:?}", xty);
+}
+
+#[test]
+fn inline_asm_memory_outputs_do_not_allocate_temp_copies() {
+    for (src, out_constraint, param_allocas) in [
+        (
+            "typedef unsigned int u32;\n\
+             void inc(u32 *p) { asm volatile(\"add %w0, %w0, #1\" : \"+Q\"(*p)); }",
+            "+Q",
+            1usize,
+        ),
+        (
+            "typedef unsigned int u32;\n\
+             void put(u32 *p, u32 v) { asm volatile(\"stlr %w1, %0\" : \"=Q\"(*p) : \"rZ\"(v)); }",
+            "=Q",
+            2usize,
+        ),
+    ] {
+        let m = lower_src_arch(src, DataModel::aarch64(), Arch::Aarch64);
+        let f = &m.functions[0];
+        let mut saw_asm = false;
+        let mut saw_output = false;
+        let mut allocas = 0usize;
+        for ins in f.blocks.iter().flat_map(|b| b.instrs.iter()) {
+            match &ins.kind {
+                InstrKind::InlineAsm { outputs, inputs, .. } => {
+                    saw_asm = true;
+                    assert_eq!(outputs[0].constraint, out_constraint);
+                    let aux = inputs[0].2;
+                    let aty = value_ty(&m, aux).expect("aux address definition");
+                    assert!(aty.is_pointer(), "memory output aux must be address, got {:?}", aty);
+                    saw_output = true;
+                }
+                InstrKind::Alloca { .. } => allocas += 1,
+                InstrKind::Store { .. } if saw_asm => {
+                    panic!("memory output must not copy back from a temp after the asm: {:?}", ins.kind);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_asm && saw_output);
+        assert_eq!(allocas, param_allocas, "memory output must not allocate a temp alloca");
+    }
 }
 
 #[test]
