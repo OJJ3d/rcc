@@ -267,8 +267,11 @@ impl<'a> Lowerer<'a> {
                 (v, ty)
             }
             "unreachable" => {
+                // GCC emits no instruction for __builtin_unreachable: it is
+                // an optimization assumption, so `if (!(x)) __builtin_unreachable()`
+                // falls through like a no-op at -O0 rather than trapping
+                // (QEMU's tcg_debug_assert relies on this in release builds).
                 let z = self.const_int(0, Type::void(), span);
-                self.set_term(Terminator::Unreachable);
                 (z, Type::void())
             }
             "trap" => {

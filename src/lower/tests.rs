@@ -318,6 +318,5 @@ fn returning_calls_and_unreachable_builtin_preserved() {
     assert!(noreturn_has_call(wrapper));
     assert!(noreturn_has_ret(wrapper));
     let dead = noreturn_func(&ir, "dead");
-    assert!(!noreturn_has_ret(dead));
-    assert!(dead.blocks.iter().any(|b| matches!(b.term, Terminator::Unreachable)));
+    assert!(noreturn_has_ret(dead), "__builtin_unreachable() must fall through like a no-op");
 }
