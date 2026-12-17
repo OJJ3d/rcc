@@ -1549,7 +1549,7 @@ impl<'a> Lowerer<'a> {
         let inherited = self.symbols.get(&name).map(|s| s.is_func && s.noreturn).unwrap_or(false);
         self.symbols.insert(
             name,
-            GlobalSym { ty, emitted, is_func: true, sig, noreturn: noreturn || inherited, reg_asm: None },
+            GlobalSym { ty, emitted, is_func: true, sig, noreturn: noreturn || inherited, reg_asm: None, tls: false },
         );
     }
 
@@ -1578,11 +1578,14 @@ impl<'a> Lowerer<'a> {
                     // the emitted symbol name.
                     let reg_asm = if decl.storage == Storage::Register { decl.asm_name.clone() } else { None };
                     let emitted = if reg_asm.is_some() { decl.name.clone() } else { decl.asm_name.clone().unwrap_or_else(|| decl.name.clone()) };
+                    let is_tls = decl.storage == Storage::ThreadLocal
+                        || decl.storage == Storage::StaticThreadLocal
+                        || decl.storage == Storage::ExternThreadLocal;
                     self.symbols.insert(
                         decl.name.clone(),
                         GlobalSym {
                             ty: decl.ty.clone(), emitted: emitted.clone(), is_func: false, sig: None,
-                            noreturn: decl.ty.is_noreturn_func(), reg_asm,
+                            noreturn: decl.ty.is_noreturn_func(), reg_asm, tls: is_tls,
                         },
                     );
                     let is_extern = ((decl.storage == Storage::Extern
@@ -1597,9 +1600,6 @@ impl<'a> Lowerer<'a> {
                         let idx = self.out.globals.len();
                         let is_static_storage = decl.storage == Storage::Static
                             || decl.storage == Storage::StaticThreadLocal;
-                        let is_tls = decl.storage == Storage::ThreadLocal
-                            || decl.storage == Storage::StaticThreadLocal
-                            || decl.storage == Storage::ExternThreadLocal;
                         let common = decl.init.is_none()
                             && self.opts.common
                             && !is_static_storage
@@ -1695,11 +1695,14 @@ impl<'a> Lowerer<'a> {
             None => decl.ty.clone(),
         };
         let init_c = decl.init.as_ref().map(|init| self.init_to_const(&eff_ty, init));
+        let is_tls = decl.storage == Storage::ThreadLocal
+            || decl.storage == Storage::StaticThreadLocal
+            || decl.storage == Storage::ExternThreadLocal;
         self.symbols.insert(
             mangled.clone(),
             GlobalSym {
                 ty: eff_ty.clone(), emitted: mangled.clone(), is_func: false, sig: None,
-                noreturn: eff_ty.is_noreturn_func(), reg_asm: None,
+                noreturn: eff_ty.is_noreturn_func(), reg_asm: None, tls: is_tls,
             },
         );
         let idx = self.out.globals.len();
@@ -1709,9 +1712,7 @@ impl<'a> Lowerer<'a> {
             is_static: true,
             weak: has_attr_named(&decl.attrs, &["weak"]),
             common: false,
-            is_thread_local: decl.storage == Storage::ThreadLocal
-                || decl.storage == Storage::StaticThreadLocal
-                || decl.storage == Storage::ExternThreadLocal,
+            is_thread_local: is_tls,
             section: attr_str_arg(&decl.attrs, &["section"]),
             init: init_c,
             alias: None,

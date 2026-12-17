@@ -42,6 +42,8 @@ use crate::elf::{ObjectFile, ObjReloc, ObjSection, ObjSymbol, Shndx, SHT_NOBITS,
 use crate::target::Arch;
 use std::collections::{HashMap, HashSet};
 
+const STT_TLS: u8 = 6;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reg {
     RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP,
@@ -186,7 +188,7 @@ impl Reg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RelocHint { None, PcRel, GotPcRel, Plt, Gotoff }
+pub enum RelocHint { None, PcRel, GotPcRel, Plt, Gotoff, Tpoff, Dtpoff, GotTpOff, TlsGd, TlsLd }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mem {

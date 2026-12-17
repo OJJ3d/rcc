@@ -4,7 +4,10 @@ use super::encode::{hi_code, suffix_size};
 
 pub(super) fn hint_suffix(h: RelocHint) -> &'static str {
     match h { RelocHint::None => "", RelocHint::PcRel => "", RelocHint::GotPcRel => "@GOTPCREL",
-              RelocHint::Plt => "@PLT", RelocHint::Gotoff => "@GOTOFF" }
+              RelocHint::Plt => "@PLT", RelocHint::Gotoff => "@GOTOFF",
+              RelocHint::Tpoff => "@TPOFF", RelocHint::Dtpoff => "@DTPOFF",
+              RelocHint::GotTpOff => "@GOTTPOFF", RelocHint::TlsGd => "@TLSGD",
+              RelocHint::TlsLd => "@TLSLD" }
 }
 
 pub(super) fn sym_expr_text(name: &str, add: i64) -> String {

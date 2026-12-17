@@ -172,16 +172,17 @@ pub(super) fn emit_global(prog: &mut AsmProgram, ctx: &ModCtx, g: &IrGlobal) {
     let align = g.align_override.unwrap_or_else(|| align_of(&g.ty, model, structs)).max(1);
     let size = size_opt(&g.ty, model, structs).unwrap_or(0);
     let bind = bind_of(g.weak, g.is_static);
+    let sym_ty = if g.is_thread_local { STT_TLS } else { STT_OBJECT };
     if let Some(alias) = &g.alias {
         prog.symbols.push(AsmSymbol {
-            name: g.name.clone(), section: g.section.clone(), bind, ty: STT_OBJECT, weak: g.weak,
+            name: g.name.clone(), section: g.section.clone(), bind, ty: sym_ty, weak: g.weak,
             size: size as u64, common_align: None, alias: Some(alias.clone()), hidden: false, abs: None,
         });
         return;
     }
     if g.common && g.init.is_none() {
         prog.symbols.push(AsmSymbol {
-            name: g.name.clone(), section: None, bind, ty: STT_OBJECT, weak: g.weak,
+            name: g.name.clone(), section: None, bind, ty: sym_ty, weak: g.weak,
             size: size as u64, common_align: Some(align.max(1) as u64), alias: None, hidden: false, abs: None,
         });
         return;
@@ -229,7 +230,7 @@ pub(super) fn emit_global(prog: &mut AsmProgram, ctx: &ModCtx, g: &IrGlobal) {
     }
     prog.items.push(AsmItem::SymbolSize { name: g.name.clone(), size: -1 });
     prog.symbols.push(AsmSymbol {
-        name: g.name.clone(), section: Some(sect), bind, ty: STT_OBJECT, weak: g.weak,
+        name: g.name.clone(), section: Some(sect), bind, ty: sym_ty, weak: g.weak,
         size: size as u64, common_align: None, alias: None, hidden: false, abs: None,
     });
 }

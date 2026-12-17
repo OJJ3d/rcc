@@ -165,6 +165,10 @@ pub struct IrModule {
     /// aliases, `.weak`/`.set` directives): raw assembler text emitted in
     /// the object ahead of the compiled functions.
     pub top_asm: Vec<String>,
+    /// Emitted names of thread-local symbols (definitions and extern
+    /// declarations) referenced in this module. Codegen uses this to pick
+    /// the TLS address sequence instead of an ordinary symbol reference.
+    pub tls_globals: Vec<String>,
 }
 
 impl IrModule {

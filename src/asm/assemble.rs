@@ -11,7 +11,8 @@ pub fn assemble(prog: &AsmProgram, arch: Arch) -> Result<Vec<u8>, String> {
 // ============================ core assembler ============================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FixKind { Abs64, Abs32, Abs32S, Abs16, Abs8, Pc32, Pc64, Pc16, Pc8, GotPcRel, Plt32, Gotoff, Got32 }
+pub(super) enum FixKind { Abs64, Abs32, Abs32S, Abs16, Abs8, Pc32, Pc64, Pc16, Pc8, GotPcRel, Plt32, Gotoff, Got32,
+                          Tpoff32, Dtpoff32, GotTpOff, TlsGd, TlsLd }
 
 pub(super) fn reloc_ty(kind: FixKind, is64: bool) -> u32 {
     if is64 {
@@ -20,6 +21,8 @@ pub(super) fn reloc_ty(kind: FixKind, is64: bool) -> u32 {
             FixKind::GotPcRel => 9, FixKind::Abs32 => 10, FixKind::Abs32S => 11,
             FixKind::Abs16 => 12, FixKind::Pc16 => 13, FixKind::Abs8 => 14, FixKind::Pc8 => 15,
             FixKind::Pc64 => 24, FixKind::Gotoff => 25,
+            FixKind::Tpoff32 => 23, FixKind::Dtpoff32 => 21, FixKind::GotTpOff => 22,
+            FixKind::TlsGd => 19, FixKind::TlsLd => 20,
         }
     } else {
         match kind {
@@ -27,6 +30,8 @@ pub(super) fn reloc_ty(kind: FixKind, is64: bool) -> u32 {
             FixKind::Got32 | FixKind::GotPcRel => 3, FixKind::Plt32 => 4, FixKind::Gotoff => 9,
             FixKind::Abs16 => 20, FixKind::Pc16 => 21, FixKind::Abs8 => 22, FixKind::Pc8 => 23,
             FixKind::Pc64 => 1,
+            FixKind::Tpoff32 => 14, FixKind::Dtpoff32 => 36, FixKind::GotTpOff => 15,
+            FixKind::TlsGd => 18, FixKind::TlsLd => 19,
         }
     }
 }
@@ -627,8 +632,13 @@ pub(super) fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<
         let sym = &p.sym;
         if sym == "." || sym.contains(SYMDIFF_SEP) { continue; }
         if by_name.contains_key(sym) || labels_snapshot.contains_key(sym) { continue; }
+        let ty = if matches!(p.kind, FixKind::Tpoff32 | FixKind::Dtpoff32 | FixKind::GotTpOff | FixKind::TlsGd | FixKind::TlsLd) {
+            STT_TLS
+        } else {
+            STT_NOTYPE
+        };
         by_name.insert(sym.clone(), builders.len());
-        builders.push(SymB { name: sym.clone(), bind: STB_GLOBAL, ty: STT_NOTYPE, other: 0,
+        builders.push(SymB { name: sym.clone(), bind: STB_GLOBAL, ty, other: 0,
                              shndx: Shndx::Undef, value: 0, size: 0, ord: builders.len() });
     }
 
@@ -726,6 +736,8 @@ pub(super) fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<
         let builder = by_name.get(sym).map(|&i| &builders[i]);
         let is_pc_end = matches!(p.kind, FixKind::Pc32 | FixKind::Pc64 | FixKind::Pc16 | FixKind::Pc8 | FixKind::Plt32)
             && !p.pc_start && !p.data_pc;
+        let is_rip_pc = is64
+            && matches!(p.kind, FixKind::GotPcRel | FixKind::GotTpOff | FixKind::TlsGd | FixKind::TlsLd);
         let local_val: Option<i64> = if is_pc_end && p.kind != FixKind::Plt32 {
             if let Some((lsec, loff)) = label { if lsec == p.sec { Some(loff as i64 + p.add - (field_off as i64 + suffix)) } else { None } }
             else if let Some(b) = builder {
@@ -759,14 +771,14 @@ pub(super) fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<
             let a = if p.data_pc { p.add }
                     else if p.pc_start { p.add + p.pos as i64 }
                     else if is_pc_end { p.add - suffix }
-                    else if p.kind == FixKind::GotPcRel && is64 { p.add - suffix }
+                    else if is_rip_pc { p.add - suffix }
                     else { p.add };
             (idx, a)
         } else if let Some((lsec, loff)) = label {
             let a = if p.data_pc { loff as i64 + p.add }
                     else if p.pc_start { loff as i64 + p.add + p.pos as i64 }
                     else if is_pc_end { loff as i64 + p.add - suffix }
-                    else if p.kind == FixKind::GotPcRel && is64 { loff as i64 + p.add - suffix }
+                    else if is_rip_pc { loff as i64 + p.add - suffix }
                     else { loff as i64 + p.add };
             (sec_sym_idx[lsec], a)
         } else {

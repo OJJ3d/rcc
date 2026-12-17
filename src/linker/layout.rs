@@ -465,8 +465,17 @@ impl Linker {
         if let Some(&first) = tls_list.first() {
             self.tls_start = Some(self.out_secs[first].addr);
             let last = *tls_list.last().unwrap();
-            self.tls_total = self.out_secs[last].addr + self.out_secs[last].data.len() as u64
+            let raw_total = self.out_secs[last].addr + self.out_secs[last].data.len() as u64
                 - self.out_secs[first].addr;
+            // Thread pointer offsets place the TLS block below TP with the
+            // block end rounded up to the maximum TLS alignment (matching
+            // glibc's _dl_determine_tlsoffset and GNU ld's TPOFF values).
+            let max_align = tls_list
+                .iter()
+                .map(|&i| self.out_secs[i].align.max(1))
+                .max()
+                .unwrap_or(1);
+            self.tls_total = align_up(raw_total, max_align);
         }
     }
 

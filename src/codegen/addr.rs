@@ -24,7 +24,11 @@ impl<'a> FnGen<'a> {
                 self.alloca_storage.get(&vid.0).copied().map(|d| KnownAddr::Frame(d, 0))
             }
             InstrKind::ConstGlobal(name, add) => {
-                if name.starts_with("@builtin.") { None } else { Some(KnownAddr::Sym(name, add)) }
+                if name.starts_with("@builtin.") || self.ctx.is_tls(&name) {
+                    None
+                } else {
+                    Some(KnownAddr::Sym(name, add))
+                }
             }
             InstrKind::Cast(CastKind::BitCast, a) => {
                 if ty.is_pointer() { self.resolve_known_addr(a, visiting) } else { None }
@@ -78,6 +82,7 @@ impl<'a> FnGen<'a> {
                 Some(mem_rbp(disp))
             }
             KnownAddr::Sym(name, add) => {
+                if self.ctx.is_tls(name) { return None; }
                 let total = add.checked_add(off)?;
                 if !self.sym_add_ok(total) { return None; }
                 let local = self.ctx.defined_local(name);
@@ -426,7 +431,7 @@ impl<'a> FnGen<'a> {
     }
 
     pub(super) fn direct_mem_for_symbol(&self, name: &str, add: i64) -> Option<Operand> {
-        if name.starts_with("@builtin.") { return None; }
+        if name.starts_with("@builtin.") || self.ctx.is_tls(name) { return None; }
         if !self.is64 && self.ctx.opts.pic { return None; }
         if self.is64 && self.ctx.opts.pic && !self.ctx.defined_local(name) { return None; }
         if add < i32::MIN as i64 || add > i32::MAX as i64 { return None; }

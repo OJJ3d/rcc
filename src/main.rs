@@ -2495,6 +2495,7 @@ fn process_c(
         &tgt.model,
         &crate::codegen::CodeGenOpts {
             pic: d.pic_effective(),
+            pie: d.pie,
             debug: d.debug,
             opt_level: d.opt_level,
             stack_protector: d.stack_protector,

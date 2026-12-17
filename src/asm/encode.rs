@@ -216,6 +216,9 @@ pub(super) fn plan_rm(insn: &Insn, argidx: usize, op: &Operand, ctx: Ctx) -> Res
         if let Some((name, add)) = &m.sym {
             let kind = match m.hint {
                 RelocHint::GotPcRel => FixKind::GotPcRel,
+                RelocHint::GotTpOff => FixKind::GotTpOff,
+                RelocHint::TlsGd => FixKind::TlsGd,
+                RelocHint::TlsLd => FixKind::TlsLd,
                 RelocHint::Gotoff => FixKind::Gotoff,
                 RelocHint::Plt => FixKind::Plt32,
                 _ => FixKind::Pc32,
@@ -232,6 +235,11 @@ pub(super) fn plan_rm(insn: &Insn, argidx: usize, op: &Operand, ctx: Ctx) -> Res
                 RelocHint::GotPcRel => if ctx.is64 { FixKind::GotPcRel } else { FixKind::Got32 },
                 RelocHint::Gotoff => FixKind::Gotoff,
                 RelocHint::Plt => FixKind::Plt32,
+                RelocHint::Tpoff => FixKind::Tpoff32,
+                RelocHint::Dtpoff => FixKind::Dtpoff32,
+                RelocHint::GotTpOff => FixKind::GotTpOff,
+                RelocHint::TlsGd => FixKind::TlsGd,
+                RelocHint::TlsLd => FixKind::TlsLd,
                 RelocHint::None => FixKind::Abs32S,
             };
             (0x00, vec![0u8; 4], Some((kind, name.clone(), *add, 4)))
@@ -241,9 +249,13 @@ pub(super) fn plan_rm(insn: &Insn, argidx: usize, op: &Operand, ctx: Ctx) -> Res
     } else if base_none {
         // index only, no base: mod=0, SIB base=5, disp32 always
         if let Some((name, add)) = &m.sym {
-            let kind = if m.hint == RelocHint::Gotoff { FixKind::Gotoff }
-                       else if m.hint == RelocHint::GotPcRel && !ctx.is64 { FixKind::Got32 }
-                       else { FixKind::Abs32S };
+            let kind = match m.hint {
+                RelocHint::Gotoff => FixKind::Gotoff,
+                RelocHint::GotPcRel if !ctx.is64 => FixKind::Got32,
+                RelocHint::Tpoff => FixKind::Tpoff32,
+                RelocHint::Dtpoff => FixKind::Dtpoff32,
+                _ => FixKind::Abs32S,
+            };
             (0x00, vec![0u8; 4], Some((kind, name.clone(), *add, 4)))
         } else {
             (0x00, (m.disp as i32).to_le_bytes().to_vec(), None)
@@ -254,6 +266,11 @@ pub(super) fn plan_rm(insn: &Insn, argidx: usize, op: &Operand, ctx: Ctx) -> Res
             RelocHint::GotPcRel => if ctx.is64 { FixKind::Abs32S } else { FixKind::Got32 },
             RelocHint::Gotoff => FixKind::Gotoff,
             RelocHint::Plt => FixKind::Plt32,
+            RelocHint::Tpoff => FixKind::Tpoff32,
+            RelocHint::Dtpoff => FixKind::Dtpoff32,
+            RelocHint::GotTpOff => FixKind::GotTpOff,
+            RelocHint::TlsGd => FixKind::TlsGd,
+            RelocHint::TlsLd => FixKind::TlsLd,
             RelocHint::None => FixKind::Abs32S,
         };
         (0x80, vec![0u8; 4], Some((kind, name.clone(), *add, 4)))
@@ -377,6 +394,11 @@ pub(super) fn imm_bytes(out: &mut Vec<u8>, pparts: &mut Vec<PPart>, op: &Operand
                 RelocHint::GotPcRel => FixKind::GotPcRel,
                 RelocHint::Gotoff => FixKind::Gotoff,
                 RelocHint::Plt => FixKind::Plt32,
+                RelocHint::Tpoff => FixKind::Tpoff32,
+                RelocHint::Dtpoff => FixKind::Dtpoff32,
+                RelocHint::GotTpOff => FixKind::GotTpOff,
+                RelocHint::TlsGd => FixKind::TlsGd,
+                RelocHint::TlsLd => FixKind::TlsLd,
                 RelocHint::None => abs_kind,
             };
             let pos = out.len();

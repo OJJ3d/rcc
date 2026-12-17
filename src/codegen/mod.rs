@@ -79,6 +79,7 @@ const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
+const STT_TLS: u8 = 6;
 
 const GP64: [Reg; 6] = [Reg::RDI, Reg::RSI, Reg::RDX, Reg::RCX, Reg::R8, Reg::R9];
 const GP_RET64: [Reg; 2] = [Reg::RAX, Reg::RDX];
@@ -86,6 +87,9 @@ const GP_RET64: [Reg; 2] = [Reg::RAX, Reg::RDX];
 #[derive(Clone, Copy, Debug)]
 pub struct CodeGenOpts {
     pub pic: bool,
+    /// Linking as a PIE executable (`-fPIE`/`-pie`): locally-defined TLS
+    /// symbols can use local-exec and extern ones initial-exec.
+    pub pie: bool,
     pub debug: bool,
     #[allow(dead_code)]
     pub opt_level: OptLevel,
@@ -117,7 +121,8 @@ pub fn compile_module(
         is64: model.is64(),
         pic: opts.pic,
     };
-    let ctx = ModCtx { funcs: &m.functions, globals: &m.globals, target, structs, model, opts };
+    let tls: HashSet<String> = m.tls_globals.iter().cloned().collect();
+    let ctx = ModCtx { funcs: &m.functions, globals: &m.globals, target, structs, model, opts, tls };
     for raw in &m.top_asm {
         prog.items.push(AsmItem::RawText(raw.clone()));
     }
@@ -168,9 +173,16 @@ struct ModCtx<'a> {
     structs: &'a StructTable,
     model: &'a DataModel,
     opts: CodeGenOpts,
+    tls: HashSet<String>,
 }
 
 impl<'a> ModCtx<'a> {
+    fn is_tls(&self, name: &str) -> bool {
+        self.tls.contains(name)
+    }
+    fn defined_here(&self, name: &str) -> bool {
+        self.globals.iter().any(|g| g.name == name)
+    }
     fn defined_local(&self, name: &str) -> bool {
         if name.starts_with(".L") { return true; }
         for g in self.globals { if g.name == name { return g.is_static; } }

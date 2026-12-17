@@ -674,7 +674,41 @@ impl<'a> FnGen<'a> {
     }
 
     // ---- global address ----
+    fn load_tls_addr(&mut self, name: &str, add: i64, dst: Reg) {
+        // x86-64 TLS models. In a PIE (or non-PIC executable) locally
+        // defined TLS symbols have a link-time-fixed offset from the thread
+        // pointer (local-exec); extern symbols go through an IE GOT slot.
+        // Shared-object PIC uses general-dynamic through __tls_get_addr.
+        let shared_pic = self.ctx.opts.pic && !self.ctx.opts.pie;
+        if !shared_pic && self.ctx.defined_here(name) {
+            self.emit("mov", 8, vec![mem_seg(0x64, 0), Operand::Reg(dst)]);
+            self.emit("add", 8, vec![Operand::ImmSym(name.to_string(), 0, RelocHint::Tpoff), Operand::Reg(dst)]);
+        } else if !shared_pic {
+            self.emit("mov", 8, vec![mem_sym(Some(Reg::RIP), name, 0, RelocHint::GotTpOff), Operand::Reg(dst)]);
+            self.emit("add", 8, vec![mem_seg(0x64, 0), Operand::Reg(dst)]);
+        } else {
+            self.emit("lea", 8, vec![mem_sym(Some(Reg::RIP), name, 0, RelocHint::TlsGd), Operand::Reg(Reg::RDI)]);
+            self.emit("call", 0, vec![Operand::Sym("__tls_get_addr".to_string(), 0, RelocHint::Plt)]);
+            if dst != Reg::RAX {
+                self.emit("mov", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(dst)]);
+            }
+        }
+        if add != 0 {
+            if add >= i32::MIN as i64 && add <= i32::MAX as i64 {
+                self.emit("add", 8, vec![Operand::Imm(add), Operand::Reg(dst)]);
+            } else {
+                let scratch = if dst == Reg::RCX { Reg::RDX } else { Reg::RCX };
+                self.load_imm(scratch, add as i128, 8);
+                self.emit("add", 8, vec![Operand::Reg(scratch), Operand::Reg(dst)]);
+            }
+        }
+    }
+
     pub(super) fn load_global_addr(&mut self, name: &str, add: i64, dst: Reg) {
+        if self.is64 && self.ctx.is_tls(name) {
+            self.load_tls_addr(name, add, dst);
+            return;
+        }
         let local = self.ctx.defined_local(name);
         // Offsets outside i32 range cannot be a PC32 addend (linker
         // truncation error): materialize the base, then add the wrapped

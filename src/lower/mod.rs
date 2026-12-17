@@ -208,6 +208,8 @@ struct GlobalSym {
     /// `register T x asm("rsp")` file-scope variables: reads materialize
     /// the register value; no storage is emitted.
     reg_asm: Option<String>,
+    /// Thread-local (`__thread`/`_Thread_local`) declaration or definition.
+    tls: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -452,6 +454,23 @@ pub fn lower(tu: &TranslationUnit, map: &SourceMap, model: &DataModel, opts: Low
         let f = lw.lower_function(&nfd, Some((mangled, caps)))?;
         lw.out.functions.push(f);
     }
+    // Collect emitted names of all TLS symbols referenced or defined in this
+    // translation unit so codegen can select the TLS address sequence.
+    let mut tls_names: Vec<String> = lw
+        .out
+        .globals
+        .iter()
+        .filter(|g| g.is_thread_local)
+        .map(|g| g.name.clone())
+        .collect();
+    for sym in lw.symbols.values() {
+        if sym.tls && !sym.is_func {
+            tls_names.push(sym.emitted.clone());
+        }
+    }
+    tls_names.sort();
+    tls_names.dedup();
+    lw.out.tls_globals = tls_names;
     Ok(lw.out)
 }
 

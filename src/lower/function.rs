@@ -454,14 +454,19 @@ impl<'a> Lowerer<'a> {
         }
         if decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal {
             let emitted = decl.asm_name.clone().unwrap_or_else(|| decl.name.clone());
-            self.symbols.entry(decl.name.clone()).or_insert(GlobalSym {
+            let tls = decl.storage == Storage::ExternThreadLocal;
+            let entry = self.symbols.entry(decl.name.clone()).or_insert(GlobalSym {
                 ty: decl.ty.clone(),
                 emitted: emitted.clone(),
                 is_func: false,
                 sig: None,
                 noreturn: decl.ty.is_noreturn_func(),
                 reg_asm: None,
+                tls,
             });
+            if tls {
+                entry.tls = true;
+            }
             if let Some(scope) = self.scopes.last_mut() {
                 scope.insert(decl.name.clone(), VarInfo { ty: decl.ty.clone(), kind: VarKind::Global(emitted) });
             }

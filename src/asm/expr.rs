@@ -133,13 +133,17 @@ pub(super) fn tokenize_expr(s: &str) -> Result<(Vec<Tok>, RelocHint), String> {
                 if j > i + 1 {
                     let word: String = chars[i + 1..j].iter().collect::<String>().to_uppercase();
                     let h = match word.as_str() {
-                        "GOTPCREL" | "GOTPCRELX" | "GOT" | "GOTTPOFF" | "TLSGD" | "TLSLD" | "TLSDESC" => RelocHint::GotPcRel,
+                        "GOTPCREL" | "GOTPCRELX" | "GOT" | "TLSDESC" => RelocHint::GotPcRel,
+                        "GOTTPOFF" => RelocHint::GotTpOff,
+                        "TLSGD" => RelocHint::TlsGd,
+                        "TLSLD" => RelocHint::TlsLd,
+                        "TPOFF" => RelocHint::Tpoff,
+                        "DTPOFF" => RelocHint::Dtpoff,
                         "PLT" => RelocHint::Plt,
                         "GOTOFF" => RelocHint::Gotoff,
                         _ => RelocHint::None,
                     };
-                    if hint == RelocHint::None { hint = if word == "GOTOFF" { RelocHint::Gotoff } else { h }; }
-                    if word == "GOTOFF" { hint = RelocHint::Gotoff; }
+                    if h != RelocHint::None { hint = h; }
                     i = j;
                 }
             }
