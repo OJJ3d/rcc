@@ -356,6 +356,25 @@ fn inline_asm_immediate_constraints_fold_to_constint() {
 }
 
 #[test]
+fn generic_function_designator_call_lowers_without_recursion() {
+    let m = lower_src(
+        "int foo(int x) { return x; }\n\
+         int bar(int x) { return x + 1; }\n\
+         int f(int x) { return _Generic(x, int: foo, default: bar)(x); }\n\
+         int g(int x) { return _Generic(x, default: bar)(x); }\n",
+        false,
+    );
+    for name in ["f", "g"] {
+        let f = m.functions.iter().find(|f| f.name == name).expect(name);
+        assert!(
+            f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| matches!(i.kind, InstrKind::Call { .. })),
+            "{} should lower a call through _Generic",
+            name
+        );
+    }
+}
+
+#[test]
 fn returning_calls_and_unreachable_builtin_preserved() {
     let ir = compile_opt_noreturn(
         "int helper(int x);\n\

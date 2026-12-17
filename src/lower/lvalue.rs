@@ -208,6 +208,10 @@ impl<'a> Lowerer<'a> {
                 self.eval_lvalue(rhs)
             }
             ExprKind::StmtExpr { body } => self.eval_stmt_expr_lvalue(body, span),
+            ExprKind::Generic { controlling, assoc, fallback } => {
+                let chosen = self.generic_chosen_expr(controlling, assoc, fallback).clone();
+                self.eval_lvalue(&chosen)
+            }
             ExprKind::CompoundLit { ty, init } => {
                 let ty = ty.clone();
                 let addr = self.alloca_temp(&ty, span);
