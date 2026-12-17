@@ -1287,3 +1287,6 @@ fn collect_label_addrs_expr(e: &Expr, out: &mut Vec<String>) {
     }
     each_sub_expr(e, &mut |sub| collect_label_addrs_expr(sub, out));
 }
+
+#[cfg(test)]
+mod tests;

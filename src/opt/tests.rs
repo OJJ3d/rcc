@@ -1,0 +1,176 @@
+use super::*;
+use crate::asm::{AsmItem, AsmProgram, Insn, Operand, Reg};
+use crate::ast::DataModel;
+use crate::ir::{Block, BlockId, Instr, InstrKind, IrFunction, IrModule, Terminator, ValueId};
+use crate::lower::{lower, LowerOpts};
+use crate::parser::{parse, ParseOpts};
+use crate::preproc::{preprocess_stdin, PreprocOpts};
+use crate::target::Arch;
+use crate::token::{SourceMap, Span};
+
+fn optimize_src(src: &str, level: OptLevel) -> IrModule {
+    let model = DataModel::x86_64();
+    let mut map = SourceMap::new();
+    let pres = preprocess_stdin(src, &mut map, &PreprocOpts::default()).expect("preprocess");
+    let tu = parse(
+        pres.tokens,
+        &map,
+        &model,
+        ParseOpts { freestanding: false, arch: Arch::X86_64 },
+    )
+    .expect("parse");
+    let mut ir = lower(
+        &tu,
+        &map,
+        &model,
+        LowerOpts { pic: false, freestanding: false, common: false, arch: Arch::X86_64 },
+    )
+    .expect("lower");
+    optimize(&mut ir, level, &model);
+    ir
+}
+
+fn all_instrs(m: &IrModule) -> Vec<&Instr> {
+    m.functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instrs.iter())
+        .collect()
+}
+
+fn has_const(m: &IrModule, v: i128) -> bool {
+    all_instrs(m).iter().any(|i| matches!(i.kind, InstrKind::ConstInt(x) if x == v))
+}
+
+#[test]
+fn constant_folds_arithmetic_tree_at_o2() {
+    let m = optimize_src("int f(void) { return (2 + 3 * 4) ^ 1; }", OptLevel::O2);
+    assert!(has_const(&m, 15), "expected folded constant 15: {:?}", all_instrs(&m));
+    assert!(
+        !all_instrs(&m).iter().any(|i| matches!(i.kind, InstrKind::BinOp(..))),
+        "binary ops should be folded away"
+    );
+}
+
+#[test]
+fn folds_constant_branch_and_drops_dead_return() {
+    let m = optimize_src("int f(void) { if (1) return 7; else return 9; }", OptLevel::O2);
+    let ins = all_instrs(&m);
+    assert!(has_const(&m, 7), "expected taken branch return: {:?}", ins);
+    assert!(!has_const(&m, 9), "dead branch constant should be gone: {:?}", ins);
+    assert!(
+        !m.functions[0].blocks.iter().any(|b| matches!(b.term, Terminator::CondBr { .. })),
+        "constant branch should be eliminated"
+    );
+}
+
+#[test]
+fn dead_code_elimination_removes_unused_computation() {
+    let m = optimize_src("int f(int x) { int y = x * 3; return 4; }", OptLevel::O2);
+    let ins = all_instrs(&m);
+    assert!(
+        !ins.iter().any(|i| matches!(i.kind, InstrKind::BinOp(crate::ast::BinOp::Mul, ..))),
+        "unused multiply should be eliminated: {:?}",
+        ins
+    );
+    assert!(has_const(&m, 4));
+}
+
+#[test]
+fn mem2reg_promotes_scalar_local_alloca() {
+    let m = optimize_src(
+        "int f(int a) { int x = a + 1; x = x * 2; return x; }",
+        OptLevel::O2,
+    );
+    let ins = all_instrs(&m);
+    assert!(
+        !ins.iter().any(|i| matches!(i.kind, InstrKind::Alloca { .. })),
+        "promoted local should not keep its alloca: {:?}",
+        ins
+    );
+    assert!(!ins.iter().any(|i| matches!(i.kind, InstrKind::Load { .. } | InstrKind::Store { .. })));
+    assert!(ins.iter().any(|i| matches!(i.kind, InstrKind::BinOp(crate::ast::BinOp::Add, ..))));
+    assert!(ins.iter().any(|i| matches!(i.kind, InstrKind::BinOp(crate::ast::BinOp::Mul, ..))));
+}
+
+#[test]
+fn narrow_unsigned_folding_wraps_to_destination_width() {
+    let m = optimize_src(
+        "unsigned char f(void) { return (unsigned char)(250 + 10); }",
+        OptLevel::O2,
+    );
+    assert!(has_const(&m, 4), "expected wrapped byte 4: {:?}", all_instrs(&m));
+    assert!(!has_const(&m, 260), "untruncated value should not remain");
+}
+
+#[test]
+fn prune_unreachable_blocks_even_at_o0() {
+    let model = DataModel::x86_64();
+    let int_ty = crate::ast::Type::int(32, true);
+    let f = IrFunction {
+        name: "f".to_string(),
+        ty: crate::ast::Type::func(int_ty.clone(), vec![], false),
+        params: vec![],
+        blocks: vec![
+            Block { id: BlockId(0), label: None, instrs: vec![], term: Terminator::Br(BlockId(1)) },
+            Block { id: BlockId(1), label: None, instrs: vec![], term: Terminator::Ret(None) },
+            Block {
+                id: BlockId(2),
+                label: None,
+                instrs: vec![Instr { id: ValueId(0), kind: InstrKind::ConstInt(99), ty: int_ty, span: Span::dummy() }],
+                term: Terminator::Ret(None),
+            },
+        ],
+        is_static: false,
+        is_inline: false,
+        plain_inline: false,
+        noreturn: false,
+        section: None,
+        weak: false,
+        alias: None,
+        used: false,
+    };
+    let mut m = IrModule { functions: vec![f], globals: vec![], top_asm: vec![] };
+    optimize(&mut m, OptLevel::O0, &model);
+    assert_eq!(m.functions[0].blocks.len(), 2);
+    assert!(!has_const(&m, 99));
+}
+
+#[test]
+fn peephole_removes_noops_and_inverts_conditional_jumps() {
+    let mut prog = AsmProgram {
+        items: vec![
+            AsmItem::Instr(Insn::sized("mov", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RAX)])),
+            AsmItem::Instr(Insn::new("push", vec![Operand::Reg(Reg::RBX)])),
+            AsmItem::Instr(Insn::new("pop", vec![Operand::Reg(Reg::RBX)])),
+            AsmItem::Instr(Insn::new("jmp", vec![Operand::Label("L1".to_string())])),
+            AsmItem::Label("L1".to_string()),
+            AsmItem::Instr(Insn::new("nop", vec![])),
+        ],
+        ..Default::default()
+    };
+    peephole(&mut prog, Arch::X86_64);
+    assert_eq!(
+        prog.items,
+        vec![AsmItem::Label("L1".to_string()), AsmItem::Instr(Insn::new("nop", vec![]))]
+    );
+
+    let mut branch = AsmProgram {
+        items: vec![
+            AsmItem::Instr(Insn::new("je", vec![Operand::Label("L1".to_string())])),
+            AsmItem::Instr(Insn::new("jmp", vec![Operand::Label("L2".to_string())])),
+            AsmItem::Label("L1".to_string()),
+            AsmItem::Instr(Insn::new("nop", vec![])),
+        ],
+        ..Default::default()
+    };
+    peephole(&mut branch, Arch::X86_64);
+    assert_eq!(
+        branch.items,
+        vec![
+            AsmItem::Instr(Insn::new("jne", vec![Operand::Label("L2".to_string())])),
+            AsmItem::Label("L1".to_string()),
+            AsmItem::Instr(Insn::new("nop", vec![])),
+        ]
+    );
+}

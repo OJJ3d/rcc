@@ -2391,3 +2391,6 @@ fn _unused(_m: &DataModel, _t: &Type) {
     let _ = align_of;
     let _ = size_of;
 }
+
+#[cfg(test)]
+mod tests;
