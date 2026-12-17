@@ -127,7 +127,7 @@ impl<'a> Lowerer<'a> {
                 }
                 self.symbols.insert(
                     name.clone(),
-                    GlobalSym { ty: Type::int(32, true), emitted: name.clone(), is_func: false, sig: None, reg_asm: None },
+                    GlobalSym { ty: Type::int(32, true), emitted: name.clone(), is_func: false, sig: None, noreturn: false, reg_asm: None },
                 );
                 let a = self.const_global(name, 0, Type::ptr(Type::int(32, true)), span);
                 LValue { addr: a, ty: Type::int(32, true), bf: None }

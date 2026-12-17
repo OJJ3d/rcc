@@ -1494,6 +1494,17 @@ impl<'a> Lowerer<'a> {
 
     // ---------- global registration ----------
 
+    pub(super) fn record_func_symbol(&mut self, name: String, ty: Type, emitted: String, sig: Option<FuncSig>, noreturn: bool) {
+        // Attributes from any declaration or the definition accumulate; a
+        // redeclaration without the attribute must not drop it.
+        let noreturn = noreturn || ty.is_noreturn_func();
+        let inherited = self.symbols.get(&name).map(|s| s.is_func && s.noreturn).unwrap_or(false);
+        self.symbols.insert(
+            name,
+            GlobalSym { ty, emitted, is_func: true, sig, noreturn: noreturn || inherited, reg_asm: None },
+        );
+    }
+
     pub(super) fn register_globals(&mut self, _tu: &TranslationUnit) -> Result<(), String> {
         let decls: Vec<ExtDecl> = self.tu.decls.clone();
         for d in &decls {
@@ -1501,10 +1512,7 @@ impl<'a> Lowerer<'a> {
                 ExtDecl::Func(fd) => {
                     let sig = sig_of(&fd.ty);
                     let emitted = fd.asm_name.clone().unwrap_or_else(|| fd.name.clone());
-                    self.symbols.insert(
-                        fd.name.clone(),
-                        GlobalSym { ty: fd.ty.clone(), emitted, is_func: true, sig, reg_asm: None },
-                    );
+                    self.record_func_symbol(fd.name.clone(), fd.ty.clone(), emitted, sig, has_attr_named(&fd.attrs, &["noreturn"]));
                 }
                 ExtDecl::Var(decl) => {
                     if decl.storage == Storage::Typedef {
@@ -1513,10 +1521,7 @@ impl<'a> Lowerer<'a> {
                     if decl.ty.is_func() {
                         let sig = sig_of(&decl.ty);
                         let emitted = decl.asm_name.clone().unwrap_or_else(|| decl.name.clone());
-                        self.symbols.insert(
-                            decl.name.clone(),
-                            GlobalSym { ty: decl.ty.clone(), emitted, is_func: true, sig, reg_asm: None },
-                        );
+                        self.record_func_symbol(decl.name.clone(), decl.ty.clone(), emitted, sig, has_attr_named(&decl.attrs, &["noreturn"]));
                         continue;
                     }
                     // File-scope `register T x asm("reg")`: no storage is
@@ -1527,7 +1532,10 @@ impl<'a> Lowerer<'a> {
                     let emitted = if reg_asm.is_some() { decl.name.clone() } else { decl.asm_name.clone().unwrap_or_else(|| decl.name.clone()) };
                     self.symbols.insert(
                         decl.name.clone(),
-                        GlobalSym { ty: decl.ty.clone(), emitted: emitted.clone(), is_func: false, sig: None, reg_asm },
+                        GlobalSym {
+                            ty: decl.ty.clone(), emitted: emitted.clone(), is_func: false, sig: None,
+                            noreturn: decl.ty.is_noreturn_func(), reg_asm,
+                        },
                     );
                     let is_extern = ((decl.storage == Storage::Extern
                         || decl.storage == Storage::ExternThreadLocal)
@@ -1641,7 +1649,10 @@ impl<'a> Lowerer<'a> {
         let init_c = decl.init.as_ref().map(|init| self.init_to_const(&eff_ty, init));
         self.symbols.insert(
             mangled.clone(),
-            GlobalSym { ty: eff_ty.clone(), emitted: mangled.clone(), is_func: false, sig: None, reg_asm: None },
+            GlobalSym {
+                ty: eff_ty.clone(), emitted: mangled.clone(), is_func: false, sig: None,
+                noreturn: eff_ty.is_noreturn_func(), reg_asm: None,
+            },
         );
         let idx = self.out.globals.len();
         self.out.globals.push(IrGlobal {

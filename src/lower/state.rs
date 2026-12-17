@@ -411,7 +411,7 @@ impl<'a> Lowerer<'a> {
         // Build the chain: [n]ptr array of addresses of captured variables.
         let elem_ty = Type::ptr(Type::void());
         let n = captures.len().max(1);
-        let chain_ty = Type { kind: TypeKind::Array { elem: Box::new(elem_ty.clone()), len: ArrayLen::Const(n) }, quals: Default::default(), align_override: None, is_vector: false };
+        let chain_ty = Type { kind: TypeKind::Array { elem: Box::new(elem_ty.clone()), len: ArrayLen::Const(n) }, quals: Default::default(), align_override: None, is_vector: false, noreturn: false };
         let chain = self.alloca_temp(&chain_ty, span);
         for (idx, (cname, _)) in captures.iter().enumerate() {
             if let Some(addr) = self.automatic_addr(cname, span) {
@@ -421,7 +421,12 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(scope) = self.nested_scopes.last_mut() {
-            scope.insert(fd.name.clone(), NestedInfo { mangled: mangled.clone(), sig: sig_of(&fd.ty), chain });
+            scope.insert(fd.name.clone(), NestedInfo {
+                mangled: mangled.clone(),
+                sig: sig_of(&fd.ty),
+                noreturn: has_attr_named(&fd.attrs, &["noreturn"]),
+                chain,
+            });
         }
         self.nested_queue.push((fd.clone(), mangled, captures));
     }

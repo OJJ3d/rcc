@@ -275,3 +275,35 @@ fn fill_rept_absolute_stride() {
     assert_eq!(d[19], 0x02);
     assert_eq!(&d[25..27], &[0xcc, 0xcc]);
 }
+
+
+#[test]
+fn alias_inherits_target_function_size() {
+    let mut prog = AsmProgram::default();
+    prog.machine = 62;
+    prog.is64 = true;
+    let mk = |name: &str, bind: u8, alias: Option<&str>, size: u64| AsmSymbol {
+        name: name.into(), section: Some(".text".into()), bind, ty: STT_FUNC,
+        weak: bind == STB_WEAK, size, common_align: None,
+        alias: alias.map(|s| s.to_string()), hidden: false, abs: None,
+    };
+    prog.symbols = vec![
+        mk("alias2", STB_WEAK, Some("alias1"), 0),
+        mk("alias1", STB_GLOBAL, Some("target"), 0),
+        mk("target", STB_GLOBAL, None, 0),
+        mk("explicit", STB_GLOBAL, Some("target"), 5),
+    ];
+    prog.items = vec![
+        AsmItem::Section { name: ".text".into(), flags: 0x2 | 0x4, entsize: 0 },
+        AsmItem::Label("target".into()),
+        AsmItem::Bytes(vec![0x90, 0xc3]),
+        AsmItem::SymbolSize { name: "target".into(), size: -1 },
+    ];
+    let bytes = assemble(&prog, Arch::X86_64).unwrap();
+    let f = crate::elf::parse_elf(&bytes).unwrap();
+    assert_eq!(sym(&f, "target").size, 2);
+    assert_eq!(sym(&f, "alias1").size, 2);
+    assert_eq!(sym(&f, "alias2").size, 2);
+    assert_eq!(sym(&f, "alias2").value, sym(&f, "target").value);
+    assert_eq!(sym(&f, "explicit").size, 5);
+}

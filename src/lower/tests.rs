@@ -145,3 +145,77 @@ fn block_reachable_follows_terminator_edges() {
     assert!(block_reachable(&blocks, live));
     assert!(!block_reachable(&blocks, dead));
 }
+
+
+fn compile_opt_noreturn(src: &str) -> IrModule {
+    let model = DataModel::x86_64();
+    let mut map = SourceMap::new();
+    let pres = preprocess_stdin(src, &mut map, &PreprocOpts::default()).expect("preprocess");
+    let tu = parse(pres.tokens, &map, &model, ParseOpts { freestanding: true, arch: Arch::X86_64 }).expect("parse");
+    let mut ir = lower(&tu, &map, &model, LowerOpts { pic: false, freestanding: true, common: false, arch: Arch::X86_64 }).expect("lower");
+    crate::opt::optimize(&mut ir, crate::opt::OptLevel::O2, &model);
+    ir
+}
+
+fn noreturn_func<'a>(ir: &'a IrModule, name: &str) -> &'a crate::ir::IrFunction {
+    ir.functions.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("missing function {}", name))
+}
+
+fn noreturn_has_ret(f: &crate::ir::IrFunction) -> bool {
+    f.blocks.iter().any(|b| matches!(b.term, Terminator::Ret(_)))
+}
+
+fn noreturn_has_call(f: &crate::ir::IrFunction) -> bool {
+    f.blocks.iter().any(|b| b.instrs.iter().any(|i| matches!(i.kind, InstrKind::Call { .. })))
+}
+
+#[test]
+fn noreturn_call_does_not_fall_through() {
+    let ir = compile_opt_noreturn(
+        "extern void panic(const char *, ...) __attribute__((noreturn));\n\
+         void stop(void) { panic(\"stop\"); }\n",
+    );
+    let stop = noreturn_func(&ir, "stop");
+    assert!(noreturn_has_call(stop));
+    assert!(!noreturn_has_ret(stop), "call to noreturn function must not emit a return path");
+    assert!(stop.blocks.iter().any(|b| matches!(b.term, Terminator::Unreachable)
+        && b.instrs.iter().any(|i| matches!(i.kind, InstrKind::Call { .. }))));
+}
+
+#[test]
+fn noreturn_attribute_survives_redeclaration_and_definition() {
+    let ir = compile_opt_noreturn(
+        "__attribute__((noreturn)) void die(void);\n\
+         void die(void);\n\
+         void caller(void) { die(); }\n\
+         void __attribute__((noreturn)) def(void) { }\n",
+    );
+    assert!(!noreturn_has_ret(noreturn_func(&ir, "caller")));
+    assert!(!noreturn_has_ret(noreturn_func(&ir, "def")));
+}
+
+#[test]
+fn noreturn_function_pointer_typedef() {
+    let ir = compile_opt_noreturn(
+        "typedef void (*stop_fn)(void) __attribute__((noreturn));\n\
+         void call_stop(stop_fn p) { p(); }\n",
+    );
+    let f = noreturn_func(&ir, "call_stop");
+    assert!(noreturn_has_call(f));
+    assert!(!noreturn_has_ret(f), "call through noreturn function pointer typedef must not fall through");
+}
+
+#[test]
+fn returning_calls_and_unreachable_builtin_preserved() {
+    let ir = compile_opt_noreturn(
+        "int helper(int x);\n\
+         int wrapper(int x) { if (x) return helper(x); return 0; }\n\
+         void dead(void) { __builtin_unreachable(); }\n",
+    );
+    let wrapper = noreturn_func(&ir, "wrapper");
+    assert!(noreturn_has_call(wrapper));
+    assert!(noreturn_has_ret(wrapper));
+    let dead = noreturn_func(&ir, "dead");
+    assert!(!noreturn_has_ret(dead));
+    assert!(dead.blocks.iter().any(|b| matches!(b.term, Terminator::Unreachable)));
+}

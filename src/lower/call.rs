@@ -150,10 +150,12 @@ impl<'a> Lowerer<'a> {
         // into %r10 just before the call).
         let mut pending_chain: Option<ValueId> = None;
         let mut nested_direct: Option<(String, Option<FuncSig>)> = None;
+        let mut callee_noreturn = false;
         if let ExprKind::Ident(name) = &func.kind {
             if self.lookup_var(name).is_none() {
                 if let Some(info) = self.lookup_nested(name) {
                     pending_chain = Some(info.chain);
+                    callee_noreturn = info.noreturn;
                     nested_direct = Some((info.mangled.clone(), info.sig.clone()));
                 }
             }
@@ -179,7 +181,14 @@ impl<'a> Lowerer<'a> {
                             && self.inline_sizes.get(name).copied().unwrap_or(0) > 8000
                             && self.cur_instr_count > 2000;
                         if !over_budget {
-                            return self.eval_inline_call(&fd, args, span);
+                            let inline_noreturn = has_attr_named(&fd.attrs, &["noreturn"])
+                                || fd.ty.is_noreturn_func()
+                                || self.symbols.get(name).map(|s| s.noreturn).unwrap_or(false);
+                            let res = self.eval_inline_call(&fd, args, span);
+                            if inline_noreturn {
+                                self.set_term(Terminator::Unreachable);
+                            }
+                            return res;
                         }
                     }
                 }
@@ -229,10 +238,12 @@ impl<'a> Lowerer<'a> {
                     if sym.is_func {
                         direct = Some((sym.emitted.clone(), sym.sig.clone()));
                         sig = sym.sig.clone();
+                        callee_noreturn = sym.noreturn || sym.ty.is_noreturn_func();
                     } else if sym.ty.is_pointer() {
                         // function pointer variable
                         let (v, t) = self.eval_expr(func);
                         sig = sig_of(&t).or_else(|| t.pointee().and_then(sig_of));
+                        callee_noreturn = sym.noreturn || sym.ty.is_noreturn_func() || t.is_noreturn_func();
                         callee_val = Some((v, t));
                     } else {
                         direct = Some((sym.emitted.clone(), sym.sig.clone()));
@@ -246,6 +257,7 @@ impl<'a> Lowerer<'a> {
         }
         if direct.is_none() && callee_val.is_none() {
             let (v, t) = self.eval_expr(func);
+            callee_noreturn = t.is_noreturn_func() || t.decay().is_noreturn_func();
             let td = t.decay();
             sig = sig_of(&td).or_else(|| td.pointee().and_then(sig_of));
             callee_val = Some((v, t));
@@ -346,6 +358,11 @@ impl<'a> Lowerer<'a> {
         let call = self.emit(InstrKind::Call { callee, args: arg_vals, sizes: arg_sizes, tail, chain: pending_chain }, ret_ty.clone(), span);
         if let Some((msg, is_error)) = attr_diag {
             self.deferred_attr_diags.push((call, span, msg, is_error));
+        }
+        if callee_noreturn {
+            // A call to a __noreturn function never falls through: close the
+            // block so no epilogue or code after the call is emitted.
+            self.set_term(Terminator::Unreachable);
         }
         (call, ret_ty)
     }

@@ -116,6 +116,22 @@ fn norm_punct(s: &str) -> &str {
     }
 }
 
+/// Propagate `__attribute__((noreturn))` onto function / pointer-to-function
+/// types declared with it (including typedefs), so calls through typedefs
+/// and function pointers carry the same non-returning property as direct calls.
+fn mark_decl_noreturn(ty: &mut Type, attrs: &[Attr]) {
+    fn reaches_func(ty: &Type) -> bool {
+        match &ty.kind {
+            TypeKind::Func { .. } => true,
+            TypeKind::Pointer(p) => reaches_func(p),
+            _ => false,
+        }
+    }
+    if attrs.iter().any(|a| a.name == "noreturn") && reaches_func(ty) {
+        ty.noreturn = true;
+    }
+}
+
 /// C11/C23 `_FloatN` / `_FloatNx` extended float types (glibc headers use
 /// them under `_GNU_SOURCE`). Mapped onto the float widths we can emit:
 /// Nx variants take the next wider supported format, 128 maps to the
@@ -486,11 +502,11 @@ impl<'a> Parser<'a> {
         // void *__vr_top; int __gr_offs; int __vr_offs; } (32 bytes, align 8).
         if self.opts.arch == crate::target::Arch::Aarch64 {
             if let Some(id) = self.va_list {
-                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false };
+                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             }
             if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list") {
                 self.va_list = Some(id);
-                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false };
+                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             }
             let members: Vec<(Option<String>, Type, Option<u32>)> = vec![
                 (Some("__stack".to_string()), Type::ptr(Type::void()), None),
@@ -505,14 +521,14 @@ impl<'a> Parser<'a> {
                 scope.tags.insert((TagKind::Struct, "__va_list".to_string()), id);
             }
             self.complete_struct(id, Some("__va_list".to_string()), members, false, false, false);
-            return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false };
+            return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
         }
         if let Some(id) = self.va_list {
-            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false }, ArrayLen::Const(1));
+            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
         }
         if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list_tag") {
             self.va_list = Some(id);
-            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false }, ArrayLen::Const(1));
+            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
         }
         let members: Vec<(Option<String>, Type, Option<u32>)> = vec![
             (Some("gp_offset".to_string()), Type::int(32, false), None),
@@ -524,7 +540,7 @@ impl<'a> Parser<'a> {
         self.va_list = Some(id);
         if let Some(scope) = self.scopes.first_mut() { scope.tags.insert((TagKind::Struct, "__va_list_tag".to_string()), id); }
         self.complete_struct(id, Some("__va_list_tag".to_string()), members, false, false, false);
-        Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false }, ArrayLen::Const(1))
+        Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1))
     }
 
     // ---------- type specifiers ----------
@@ -868,7 +884,7 @@ impl<'a> Parser<'a> {
             });
             let align_override = self.align_from_attrs(&trailing).or_else(|| self.align_from_attrs(&attrs));
             self.complete_struct(id, name.clone(), members, packed, is_union, sso_reversed);
-            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false };
+            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             if let Some(a) = align_override { ty.align_override = Some(a); }
             Ok((ty, Vec::new()))
         } else {
@@ -876,7 +892,7 @@ impl<'a> Parser<'a> {
                 Some(n) => self.tag_ref(kind, n),
                 None => self.create_struct_placeholder(None, is_union),
             };
-            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false };
+            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             if let Some(a) = self.align_from_attrs(&lead) { ty.align_override = Some(a); }
             Ok((ty, post))
         }
@@ -989,7 +1005,7 @@ impl<'a> Parser<'a> {
                 info.constants = constants;
                 info.underlying = underlying;
             }
-            let mut ty = Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false };
+            let mut ty = Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             if let Some(a) = self.align_from_attrs(&all_attrs) { ty.align_override = Some(a); }
             Ok((ty, Vec::new()))
         } else {
@@ -997,7 +1013,7 @@ impl<'a> Parser<'a> {
                 Some(n) => self.tag_ref(TagKind::Enum, n),
                 None => self.create_enum_placeholder(None),
             };
-            Ok((Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false }, post))
+            Ok((Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, post))
         }
     }
     fn packed_enum_underlying(constants: &[(String, i128)], model: &DataModel) -> Type {
@@ -1210,7 +1226,10 @@ impl<'a> Parser<'a> {
                     let extra = self.parse_attrs()?;
                     declared.attrs.extend(extra);
                 }
-                let ty = self.build_type(&ds, &declared);
+                let mut ty = self.build_type(&ds, &declared);
+                let mut all_attrs = ds.attrs.clone();
+                all_attrs.extend(declared.attrs.iter().cloned());
+                mark_decl_noreturn(&mut ty, &all_attrs);
                 params.push(ty);
                 names.push(declared.name.unwrap_or_default());
             }
@@ -1291,7 +1310,7 @@ impl<'a> Parser<'a> {
         // Intern synthetic _Complex types by element type.
         for (i, s) in self.structs.structs.iter().enumerate() {
             if s.is_complex && s.fields.len() == 2 && s.fields[0].ty == elem {
-                return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false };
+                return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             }
         }
         let id = self.create_struct_placeholder(None, false);
@@ -1303,7 +1322,7 @@ impl<'a> Parser<'a> {
         if let Some(info) = self.structs.structs.get_mut(id as usize) {
             info.is_complex = true;
         }
-        Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false }
+        Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }
     }
 
     fn build_type(&mut self, ds: &DeclSpec, declared: &Declared) -> Type {
@@ -1333,12 +1352,16 @@ impl<'a> Parser<'a> {
         if self.can_start_abstract() {
             let declared = self.parse_declarator(false)?;
             ty = Self::apply_wraps(ty, &declared.wraps);
+            let mut all_attrs = ds.attrs.clone();
+            all_attrs.extend(declared.attrs.iter().cloned());
+            mark_decl_noreturn(&mut ty, &all_attrs);
             if declared.wraps.is_empty() {
                 ty = self.apply_mode_attr(ty, &declared.attrs, &ds.attrs);
                 ty = self.apply_vector_attr(ty, &declared.attrs, &ds.attrs);
             }
             if let Some(a) = self.align_from_attrs(&declared.attrs).or(ds.align_override) { ty.align_override = Some(a); }
         } else {
+            mark_decl_noreturn(&mut ty, &ds.attrs);
             ty = self.apply_mode_attr(ty, &[], &ds.attrs);
             ty = self.apply_vector_attr(ty, &[], &ds.attrs);
             if let Some(a) = ds.align_override {
@@ -1700,6 +1723,7 @@ impl<'a> Parser<'a> {
             attrs.extend(more_attrs);
             let asm_name = extra.1.clone().or(more_asm);
             let mut ty = self.build_type(ds, &cur);
+            mark_decl_noreturn(&mut ty, &attrs);
             if ty.align_override.is_none() {
                 if let Some(a) = self.align_from_attrs(&attrs) { ty.align_override = Some(a); }
             }
@@ -1827,7 +1851,7 @@ impl<'a> Parser<'a> {
             let trailing = self.parse_trailing();
             if self.is_punct("{") {
                 let (trailing_attrs, trailing_asm) = trailing?;
-                let ty = self.build_type(&ds, &first);
+                let mut ty = self.build_type(&ds, &first);
                 let (params, mut param_names) = match (ty.func_parts(), Self::outermost_func(&first.wraps)) {
                     (Some((_, ps, _)), Some(Wrap::Func { names, .. })) => (ps.to_vec(), names.clone()),
                     _ => (Vec::new(), Vec::new()),
@@ -1853,6 +1877,7 @@ impl<'a> Parser<'a> {
                 attrs.extend(ds.attrs.iter().cloned());
                 attrs.extend(first.attrs.iter().cloned());
                 attrs.extend(trailing_attrs.iter().cloned());
+                mark_decl_noreturn(&mut ty, &attrs);
                 return Ok(vec![Stmt { kind: StmtKind::NestedFunc(Box::new(FuncDef {
                     name: fname, ty, param_names: synth_names, body: Some(body),
                     storage: ds.storage.unwrap_or(Storage::Extern),
@@ -2171,6 +2196,7 @@ impl<'a> Parser<'a> {
                     // earlier declaration onto the function type so that
                     // __alignof__(func) sees it (align-3.c).
                     let mut ty = ty;
+                    mark_decl_noreturn(&mut ty, &attrs);
                     if ty.align_override.is_none() {
                         // also check the already-registered scoped type
                         let fname0 = first.name.clone().unwrap_or_default();

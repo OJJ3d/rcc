@@ -61,7 +61,12 @@ impl<'a> Lowerer<'a> {
                 self.scopes[0].insert(cname.clone(), VarInfo { ty: cty.clone(), kind: VarKind::Capture(idx as u32) });
             }
             if let Some(scope) = self.nested_scopes.first_mut() {
-                scope.insert(fd.name.clone(), NestedInfo { mangled: mangled.clone(), sig: sig_of(&fd.ty), chain: chain_val });
+                scope.insert(fd.name.clone(), NestedInfo {
+                    mangled: mangled.clone(),
+                    sig: sig_of(&fd.ty),
+                    noreturn: has_attr_named(&fd.attrs, &["noreturn"]),
+                    chain: chain_val,
+                });
             }
         }
         let mut ir_params: Vec<IrParam> = Vec::new();
@@ -101,9 +106,16 @@ impl<'a> Lowerer<'a> {
         if let Some(e) = self.pending_error.take() {
             return Err(e);
         }
+        let fn_noreturn = has_attr_named(&fd.attrs, &["noreturn"])
+            || fd.ty.is_noreturn_func()
+            || (nested_ctx.is_none() && self.symbols.get(&fd.name).map(|s| s.noreturn).unwrap_or(false));
         if !self.dead() {
             self.run_cleanups_to(0, span);
-            if ret_ty.is_void() {
+            if fn_noreturn {
+                // Attribute promises no return; reaching the end is
+                // undefined, trap rather than emit an epilogue.
+                self.set_term(Terminator::Unreachable);
+            } else if ret_ty.is_void() {
                 self.set_term(Terminator::Ret(None));
             } else {
                 let z = self.const_zero(&ret_ty, span);
@@ -435,10 +447,7 @@ impl<'a> Lowerer<'a> {
         if decl.ty.is_func() {
             let sig = sig_of(&decl.ty);
             let emitted = decl.asm_name.clone().unwrap_or_else(|| decl.name.clone());
-            self.symbols.insert(
-                decl.name.clone(),
-                GlobalSym { ty: decl.ty.clone(), emitted, is_func: true, sig, reg_asm: None },
-            );
+            self.record_func_symbol(decl.name.clone(), decl.ty.clone(), emitted, sig, has_attr_named(&decl.attrs, &["noreturn"]));
             return;
         }
         if decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal {
@@ -448,6 +457,7 @@ impl<'a> Lowerer<'a> {
                 emitted: emitted.clone(),
                 is_func: false,
                 sig: None,
+                noreturn: decl.ty.is_noreturn_func(),
                 reg_asm: None,
             });
             if let Some(scope) = self.scopes.last_mut() {

@@ -202,6 +202,9 @@ struct GlobalSym {
     emitted: String,
     is_func: bool,
     sig: Option<FuncSig>,
+    /// Function carries `__attribute__((noreturn))` / `_Noreturn` on any
+    /// declaration or definition in this TU. Calls to it do not fall through.
+    noreturn: bool,
     /// `register T x asm("rsp")` file-scope variables: reads materialize
     /// the register value; no storage is emitted.
     reg_asm: Option<String>,
@@ -221,6 +224,7 @@ enum VarKind {
 struct NestedInfo {
     mangled: String,
     sig: Option<FuncSig>,
+    noreturn: bool,
     /// Static-chain array address value in the enclosing IR.
     chain: ValueId,
 }

@@ -76,9 +76,11 @@ pub struct Type {
     /// but values pass/return like aggregates in SSE/GP registers and do
     /// not decay to pointers.
     pub is_vector: bool,
+    /// Function (or pointer-to-function) type declared noreturn.
+    pub noreturn: bool,
 }
 
-fn t(kind: TypeKind) -> Type { Type { kind, quals: Quals::default(), align_override: None, is_vector: false } }
+fn t(kind: TypeKind) -> Type { Type { kind, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false } }
 
 impl Type {
     pub fn void() -> Self { t(TypeKind::Void) }
@@ -144,7 +146,16 @@ impl Type {
     pub fn unqualified(&self) -> Type {
         let mut c = self.clone();
         c.quals = Quals::default();
+        c.noreturn = false;
         c
+    }
+    /// Function, or pointer chain to function, declared noreturn.
+    pub fn is_noreturn_func(&self) -> bool {
+        match &self.kind {
+            TypeKind::Func { .. } => self.noreturn,
+            TypeKind::Pointer(p) => self.noreturn || p.is_noreturn_func(),
+            _ => false,
+        }
     }
     /// Function-to-pointer / array-to-pointer decay (returns new type).
     /// Vector types do not decay.
@@ -725,7 +736,7 @@ pub fn type_of(
                     let common = usual_arith_type(&le, &re, model);
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
                         }
                     }
                     return ld;
@@ -734,7 +745,7 @@ pub fn type_of(
                     let common = if matches!(op, BinOp::Shl | BinOp::Shr) { promote_int(&le, model) } else { usual_arith_type(&le, &rd, model) };
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
                         }
                     }
                     return ld;
@@ -743,7 +754,7 @@ pub fn type_of(
                     let common = usual_arith_type(&ld, &re, model);
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
                         }
                     }
                     return rd;

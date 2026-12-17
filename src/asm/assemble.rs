@@ -600,6 +600,28 @@ pub(super) fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<
             }
         }
     }
+    // Alias symbols inherit the target symbol's size when they have no size
+    // of their own. GCC/gas do the same for function aliases and objtool
+    // rejects STT_FUNC symbols with st_size 0 ("missing an ELF size annotation").
+    for _ in 0..4 {
+        let mut progress = false;
+        for (bi, target) in &aliases {
+            if builders[*bi].size != 0 {
+                continue;
+            }
+            let target_size = match by_name.get(target) {
+                Some(&ti) => builders[ti].size,
+                None => 0,
+            };
+            if target_size != 0 {
+                builders[*bi].size = target_size;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
     // discover undefined symbols referenced by fixups, in encounter order
     for p in &core.pendings {
         let sym = &p.sym;
