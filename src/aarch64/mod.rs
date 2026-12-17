@@ -10,6 +10,7 @@
 pub mod asm;
 pub mod codegen;
 pub mod encode;
+pub mod sysregs;
 
 use crate::ast::{DataModel, StructTable};
 use crate::codegen::CodeGenOpts;

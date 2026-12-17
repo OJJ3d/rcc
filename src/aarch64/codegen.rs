@@ -4,13 +4,13 @@
 //! resolved with edge trampolines and a per-block staging area so parallel
 //! copies are preserved.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{ArrayLen, BinOp, DataModel, StructTable, Type, TypeKind, UnOp};
 use crate::codegen::CodeGenOpts;
 use crate::ir::{
-    AtomicOrder, AtomicRmwOp, Block, CastKind, Instr, InstrKind, IrConst, IrFunction, IrGlobal,
-    IrModule, Terminator, ValueId,
+    AtomicOrder, AtomicRmwOp, Block, BlockId, CastKind, Instr, InstrKind, IrConst, IrFunction,
+    IrGlobal, IrModule, Terminator, ValueId,
 };
 use crate::target::TargetInfo;
 
@@ -28,7 +28,64 @@ pub fn compile(
     }
     out.push_str(".text\n");
     let ctx = ModCtx { ir, tgt, structs, model, opts };
+    // Emit only reachable static inline functions (GCC never emits unused
+    // header inlines; some contain asm "i" constraints that are only valid
+    // after inlining at constant call sites).
+    let mut keep_fn: HashSet<usize> = HashSet::new();
+    let mut work: Vec<String> = Vec::new();
     for (idx, f) in ir.functions.iter().enumerate() {
+        let is_static_inline = f.is_static && f.is_inline;
+        if !is_static_inline || f.used || f.weak {
+            keep_fn.insert(idx);
+            work.push(f.name.clone());
+        }
+    }
+    // Globals may take the address of static inline functions.
+    fn collect_const_refs(c: &IrConst, out: &mut Vec<String>) {
+        match c {
+            IrConst::Global(n, _) => out.push(n.clone()),
+            IrConst::Array(v) | IrConst::Struct(v) => {
+                for e in v {
+                    collect_const_refs(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for g in &ir.globals {
+        if let Some(init) = &g.init {
+            collect_const_refs(init, &mut work);
+        }
+        if let Some(a) = &g.alias {
+            work.push(a.clone());
+        }
+    }
+    // Also keep functions named in raw top-asms conservatively? Names only
+    // matter if symbol exists; skip unknown.
+    while let Some(name) = work.pop() {
+        if let Some((idx, f)) = ir.functions.iter().enumerate().find(|(_, f)| f.name == name) {
+            if keep_fn.insert(idx) {
+                for b in &f.blocks {
+                    for ins in &b.instrs {
+                        if let InstrKind::ConstGlobal(n, _) = &ins.kind {
+                            if !n.starts_with('@') {
+                                work.push(n.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(a) = &f.alias {
+                    work.push(a.clone());
+                }
+            }
+        }
+    }
+    // Emit kept functions in original order, preserving function indices for
+    // block labels (index = original position in ir.functions).
+    for (idx, f) in ir.functions.iter().enumerate() {
+        if !keep_fn.contains(&idx) {
+            continue;
+        }
         emit_function(&mut out, &ctx, idx, f)?;
     }
     for g in &ir.globals {
@@ -88,6 +145,10 @@ fn is_agg(ty: &Type) -> bool {
     )
 }
 
+fn is_wide_int(ty: &Type, structs: &StructTable) -> bool {
+    matches!(int_kind(ty, structs), Some((bits, _)) if bits > 64)
+}
+
 fn int_kind(ty: &Type, structs: &StructTable) -> Option<(u32, bool)> {
     match &ty.kind {
         TypeKind::Bool => Some((8, false)),
@@ -132,6 +193,8 @@ fn round_up(v: u64, a: u64) -> u64 {
 fn slot_size_for(ty: &Type, model: &DataModel, structs: &StructTable) -> u64 {
     if is_agg(ty) {
         round_up(type_size(ty, model, structs).max(1) as u64, 8)
+    } else if matches!(int_kind(ty, structs), Some((bits, _)) if bits > 64) {
+        16
     } else {
         8
     }
@@ -141,6 +204,8 @@ fn slot_align_for(ty: &Type, model: &DataModel, structs: &StructTable) -> u64 {
     if is_agg(ty) {
         let a = type_align(ty, model, structs) as u64;
         round_up(a.max(8), 8).min(16)
+    } else if matches!(int_kind(ty, structs), Some((bits, _)) if bits > 64) {
+        8
     } else {
         8
     }
@@ -298,6 +363,17 @@ fn classify_args(p_tys: &[Type], structs: &StructTable, model: &DataModel) -> (V
                     st.nsaa = off + 8;
                 }
             }
+        } else if matches!(int_kind(ty, structs), Some((bits, _)) if bits > 64) {
+            if st.ngrn + 2 <= 8 {
+                locs.push(Loc::Gp(st.ngrn, 2));
+                st.ngrn += 2;
+            } else {
+                st.ngrn = 8;
+                let al = type_align(ty, model, structs).max(8);
+                let off = ahead(st.nsaa, al);
+                locs.push(Loc::Stack(off, 16));
+                st.nsaa = off + 16;
+            }
         } else if ty.is_float() {
             if st.nsrn < 8 {
                 locs.push(Loc::Fp(st.nsrn, 1));
@@ -372,6 +448,8 @@ struct FnGen<'a> {
 
     val_ty: HashMap<u32, Type>,
     defs: HashMap<u32, (usize, usize)>,
+    asm_mem_addr: HashMap<(u32, usize), ValueId>,
+    skip_ids: HashSet<u32>,
 
     value_disp: HashMap<u32, i64>,
     alloca_disp: HashMap<u32, i64>,
@@ -418,6 +496,38 @@ impl<'a> FnGen<'a> {
         }
         let ret_class = classify_ret(&ret_ty, ctx.structs, ctx.model);
         let (param_locs, param_state) = classify_args(&param_tys, ctx.structs, ctx.model);
+        // Memory-constraint recovery for "Q" inputs: the shared lowering
+        // currently evaluates `"Q" (*(volatile T *)p)` as a value Load instead
+        // of an lvalue address. Recover the address from the Load's pointer and
+        // drop the spurious load when it has no other users.
+        let mut asm_mem_addr: HashMap<(u32, usize), ValueId> = HashMap::new();
+        let mut skip_ids: HashSet<u32> = HashSet::new();
+        {
+            let uses = count_value_uses(func);
+            for b in &func.blocks {
+                for ins in &b.instrs {
+                    if let InstrKind::InlineAsm { inputs, outputs, .. } = &ins.kind {
+                        let n_out = outputs.len();
+                        for (ri, (c, _, v)) in inputs[n_out..].iter().enumerate() {
+                            let core: String = c
+                                .chars()
+                                .filter(|ch| !matches!(ch, '=' | '+' | '&' | '%' | '*' | '?'))
+                                .collect();
+                            if core == "Q" {
+                                if let Some(&(bi, ii)) = defs.get(&v.0) {
+                                    if let InstrKind::Load { ptr } = &func.blocks[bi].instrs[ii].kind {
+                                        asm_mem_addr.insert((ins.id.0, n_out + ri), *ptr);
+                                        if uses.get(&v.0).copied().unwrap_or(0) == 1 {
+                                            skip_ids.insert(v.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut g = FnGen {
             ctx,
             func,
@@ -425,6 +535,8 @@ impl<'a> FnGen<'a> {
             out: String::new(),
             val_ty,
             defs,
+            asm_mem_addr,
+            skip_ids,
             value_disp: HashMap::new(),
             alloca_disp: HashMap::new(),
             ref_arg_temp: HashMap::new(),
@@ -623,30 +735,26 @@ impl<'a> FnGen<'a> {
             return;
         }
         // Optionally use movn when the value is mostly ones.
-        let all_ones_except = {
-            let mut chunks = [0u16; 4];
-            for i in 0..4 {
-                chunks[i] = ((val >> (16 * i)) & 0xffff) as u16;
+        let mut chunks = [0u16; 4];
+        for i in 0..4 {
+            chunks[i] = ((val >> (16 * i)) & 0xffff) as u16;
+        }
+        let ffff_count = chunks.iter().filter(|&&c| c == 0xffff).count();
+        if ffff_count >= 3 {
+            if ffff_count == 4 {
+                self.line(&format!("movn {}, #0", reg));
+                return;
             }
-            chunks.iter().filter(|&&c| c == 0xffff).count() >= 3
-        };
-        if all_ones_except {
-            let mut first = true;
+            let hw = chunks.iter().position(|&c| c != 0xffff).unwrap();
+            let imm = (!chunks[hw]) & 0xffff;
+            if hw == 0 {
+                self.line(&format!("movn {}, #{}", reg, imm));
+            } else {
+                self.line(&format!("movn {}, #{}, lsl #{}", reg, imm, 16 * hw));
+            }
             for i in 0..4 {
-                let chunk = ((!val) >> (16 * i)) & 0xffff;
-                if chunk == 0 && i != 0 {
-                    continue;
-                }
-                if first {
-                    if i == 0 {
-                        self.line(&format!("movn {}, #{}", reg, chunk));
-                    } else {
-                        // movn with shifted first chunk isn't available; fall back
-                        return self.emit_movz_movk(reg, val);
-                    }
-                    first = false;
-                } else {
-                    self.line(&format!("movk {}, #{}, lsl #{}", reg, chunk, 16 * i));
+                if i != hw && chunks[i] != 0xffff {
+                    self.line(&format!("movk {}, #{}, lsl #{}", reg, chunks[i], 16 * i));
                 }
             }
             return;
@@ -1075,7 +1183,7 @@ impl<'a> FnGen<'a> {
             match *loc {
                 Loc::None => {}
                 Loc::Gp(r, cnt) => {
-                    if is_agg(ty) {
+                    if is_agg(ty) || is_wide_int(ty, self.ctx.structs) {
                         let tmp = "x16";
                         self.emit_slot_addr(tmp, disp);
                         self.line(&format!("str x{}, [{}]", r, tmp));
@@ -1151,7 +1259,7 @@ impl<'a> FnGen<'a> {
                 }
                 Loc::Stack(off, _sz) => {
                     let src_off = 16 + off as i64; // positive from x29
-                    if is_agg(ty) {
+                    if is_agg(ty) || is_wide_int(ty, self.ctx.structs) {
                         let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
                         self.emit_slot_addr("x9", disp);
                         // source address
@@ -1388,6 +1496,11 @@ impl<'a> FnGen<'a> {
     fn emit_instr(&mut self, ins: &Instr) -> Result<(), String> {
         let id = ins.id;
         let ty = ins.ty.clone();
+        if self.skip_ids.contains(&id.0) {
+            if matches!(ins.kind, InstrKind::Load { .. }) {
+                return Ok(());
+            }
+        }
         match &ins.kind {
             InstrKind::ConstInt(v) => {
                 if let Some(bits) = float_bits_of(&ty) {
@@ -1452,7 +1565,7 @@ impl<'a> FnGen<'a> {
             InstrKind::Cast(kind, a) => self.emit_cast(ins, *kind, *a)?,
             InstrKind::Load { ptr } => {
                 self.load_raw_x(*ptr, "x9")?;
-                if is_agg(&ty) {
+                if is_agg(&ty) || is_wide_int(&ty, self.ctx.structs) {
                     let sz = type_size(&ty, self.ctx.model, self.ctx.structs) as u64;
                     let disp = self.disp_of(id)?;
                     self.emit_slot_addr("x10", disp);
@@ -1465,7 +1578,7 @@ impl<'a> FnGen<'a> {
             }
             InstrKind::Store { ptr, val } => {
                 self.load_raw_x(*ptr, "x9")?;
-                if is_agg(&ty) {
+                if is_agg(&ty) || is_wide_int(&ty, self.ctx.structs) {
                     let sz = type_size(&ty, self.ctx.model, self.ctx.structs) as u64;
                     let sdisp = self.disp_of(*val)?;
                     self.emit_slot_addr("x10", sdisp);
@@ -1581,11 +1694,8 @@ impl<'a> FnGen<'a> {
                 if template.trim().is_empty() && targets.is_empty() {
                     return Ok(());
                 }
-                let _ = (outputs, inputs, clobbers, volatile_);
-                return Err(self.err(format!(
-                    "inline asm not implemented yet: '{}'",
-                    template.replace('\n', "\\n")
-                )));
+                let _ = volatile_;
+                self.emit_inline_asm(ins, template, outputs, inputs, clobbers, targets)?;
             }
         }
         Ok(())
@@ -1617,6 +1727,12 @@ impl<'a> FnGen<'a> {
         let (abits, asigned) = int_kind(&aty, self.ctx.structs).unwrap_or((32, false));
         let (bbits, bsigned) = int_kind(&bty, self.ctx.structs).unwrap_or((32, false));
         let signed = asigned && bsigned;
+        let wide = abits > 64
+            || bbits > 64
+            || matches!(int_kind(&rty, self.ctx.structs), Some((rb, _)) if rb > 64);
+        if wide {
+            return self.emit_binop_wide(ins, op, a, b);
+        }
         let width = abits.max(bbits).max(32).min(64);
         let is64 = width == 64;
         let (x, w) = if is64 { ("x", "x") } else { ("w", "w") };
@@ -1683,6 +1799,176 @@ impl<'a> FnGen<'a> {
             self.emit_canon("x9", rbits, rsigned);
         }
         self.store_raw_x(id, "x9")?;
+        Ok(())
+    }
+
+    fn load_wide_halves(&mut self, id: ValueId, lo: &str, hi: &str) -> Result<(), String> {
+        let ty = self.val_ty(id);
+        let (bits, signed) = int_kind(&ty, self.ctx.structs).unwrap_or((64, false));
+        self.load_raw_x(id, lo)?;
+        if bits > 64 {
+            let disp = self.disp_of(id)?;
+            self.load_raw_at(disp, 8, hi)?;
+        } else if signed {
+            self.line(&format!("asr {}, {}, #63", hi, lo));
+        } else {
+            self.line(&format!("movz {}, #0", hi));
+        }
+        Ok(())
+    }
+
+    fn emit_shl128(&mut self) {
+        let l_done = self.new_label("shl128d");
+        let l_ge = self.new_label("shl128g");
+        let l_zero = self.new_label("shl128z");
+        self.line(&format!("cbz x11, {}", l_done));
+        self.line("cmp x11, #128");
+        self.line(&format!("b.hs {}", l_zero));
+        self.line("cmp x11, #64");
+        self.line(&format!("b.hs {}", l_ge));
+        self.line("neg x13, x11");
+        self.line("lsr x14, x9, x13");
+        self.line("lsl x10, x10, x11");
+        self.line("orr x10, x10, x14");
+        self.line("lsl x9, x9, x11");
+        self.line(&format!("b {}", l_done));
+        self.label(&l_ge);
+        self.line("sub x13, x11, #64");
+        self.line("lsl x10, x9, x13");
+        self.line("movz x9, #0");
+        self.line(&format!("b {}", l_done));
+        self.label(&l_zero);
+        self.line("movz x9, #0");
+        self.line("movz x10, #0");
+        self.label(&l_done);
+    }
+
+    fn emit_shr128(&mut self, signed: bool) {
+        let l_done = self.new_label("shr128d");
+        let l_ge = self.new_label("shr128g");
+        let l_big = self.new_label("shr128b");
+        let shr = if signed { "asr" } else { "lsr" };
+        self.line(&format!("cbz x11, {}", l_done));
+        self.line("cmp x11, #128");
+        self.line(&format!("b.hs {}", l_big));
+        self.line("cmp x11, #64");
+        self.line(&format!("b.hs {}", l_ge));
+        self.line("neg x13, x11");
+        self.line("lsl x14, x10, x13");
+        self.line("lsr x9, x9, x11");
+        self.line("orr x9, x9, x14");
+        self.line(&format!("{} x10, x10, x11", shr));
+        self.line(&format!("b {}", l_done));
+        self.label(&l_ge);
+        self.line("sub x13, x11, #64");
+        self.line(&format!("{} x9, x10, x13", shr));
+        if signed {
+            self.line("asr x10, x10, #63");
+        } else {
+            self.line("movz x10, #0");
+        }
+        self.line(&format!("b {}", l_done));
+        self.label(&l_big);
+        if signed {
+            self.line("asr x9, x10, #63");
+            self.line("asr x10, x10, #63");
+        } else {
+            self.line("movz x9, #0");
+            self.line("movz x10, #0");
+        }
+        self.label(&l_done);
+    }
+
+    fn emit_binop_wide(&mut self, ins: &Instr, op: BinOp, a: ValueId, b: ValueId) -> Result<(), String> {
+        let id = ins.id;
+        let aty = self.val_ty(a);
+        let bty = self.val_ty(b);
+        let (_, asigned) = int_kind(&aty, self.ctx.structs).unwrap_or((128, false));
+        let (_, bsigned) = int_kind(&bty, self.ctx.structs).unwrap_or((128, false));
+        let signed = asigned && bsigned;
+        self.load_wide_halves(a, "x9", "x10")?;
+        self.load_wide_halves(b, "x11", "x12")?;
+        match op {
+            BinOp::Add => {
+                self.line("adds x9, x9, x11");
+                self.line("adc x10, x10, x12");
+            }
+            BinOp::Sub => {
+                self.line("subs x9, x9, x11");
+                self.line("sbc x10, x10, x12");
+            }
+            BinOp::Mul => {
+                self.line("mul x13, x9, x11");
+                self.line("umulh x14, x9, x11");
+                self.line("madd x14, x9, x12, x14");
+                self.line("madd x14, x10, x11, x14");
+                self.line("mov x9, x13");
+                self.line("mov x10, x14");
+            }
+            BinOp::BitAnd => {
+                self.line("and x9, x9, x11");
+                self.line("and x10, x10, x12");
+            }
+            BinOp::BitOr => {
+                self.line("orr x9, x9, x11");
+                self.line("orr x10, x10, x12");
+            }
+            BinOp::BitXor => {
+                self.line("eor x9, x9, x11");
+                self.line("eor x10, x10, x12");
+            }
+            BinOp::Shl => self.emit_shl128(),
+            BinOp::Shr => self.emit_shr128(asigned),
+            BinOp::Eq | BinOp::Ne => {
+                self.line("cmp x10, x12");
+                self.line("ccmp x9, x11, #0, eq");
+                let cond = if op == BinOp::Eq { "eq" } else { "ne" };
+                self.line(&format!("cset x9, {}", cond));
+                self.store_raw_x(id, "x9")?;
+                return Ok(());
+            }
+            BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                let (hi_cond, lo_cond) = match (op, signed) {
+                    (BinOp::Lt, true) => ("lt", "lt"),
+                    (BinOp::Lt, false) => ("lo", "lo"),
+                    (BinOp::Le, true) => ("lt", "le"),
+                    (BinOp::Le, false) => ("lo", "ls"),
+                    (BinOp::Gt, true) => ("gt", "gt"),
+                    (BinOp::Gt, false) => ("hi", "hi"),
+                    (BinOp::Ge, true) => ("gt", "ge"),
+                    (BinOp::Ge, false) => ("hi", "hs"),
+                    _ => unreachable!(),
+                };
+                self.line("cmp x10, x12");
+                self.line(&format!("cset x13, {}", hi_cond));
+                self.line("cset x14, eq");
+                self.line("cmp x9, x11");
+                self.line(&format!("cset x15, {}", lo_cond));
+                self.line("and x14, x14, x15");
+                self.line("orr x9, x13, x14");
+                self.store_raw_x(id, "x9")?;
+                return Ok(());
+            }
+            BinOp::LogAnd | BinOp::LogOr => {
+                self.line("orr x13, x9, x10");
+                self.line("cmp x13, #0");
+                self.line("cset x13, ne");
+                self.line("orr x14, x11, x12");
+                self.line("cmp x14, #0");
+                self.line("cset x14, ne");
+                if op == BinOp::LogAnd {
+                    self.line("and w9, w13, w14");
+                } else {
+                    self.line("orr w9, w13, w14");
+                }
+                self.store_raw_x(id, "x9")?;
+                return Ok(());
+            }
+            _ => return Err(self.err("128-bit binop unsupported")),
+        }
+        let disp = self.disp_of(id)?;
+        self.store_raw_at(disp, 0, "x9")?;
+        self.store_raw_at(disp, 8, "x10")?;
         Ok(())
     }
 
@@ -1775,6 +2061,53 @@ impl<'a> FnGen<'a> {
         let id = ins.id;
         let ty = ins.ty.clone();
         let aty = self.val_ty(a);
+        let wide = is_wide_int(&aty, self.ctx.structs)
+            || is_wide_int(&ty, self.ctx.structs);
+        if wide {
+            match op {
+                UnOp::Neg => {
+                    self.load_wide_halves(a, "x9", "x10")?;
+                    self.line("mvn x9, x9");
+                    self.line("mvn x10, x10");
+                    self.line("adds x9, x9, #1");
+                    self.line("adc x10, x10, xzr");
+                    if is_wide_int(&ty, self.ctx.structs) {
+                        let disp = self.disp_of(id)?;
+                        self.store_raw_at(disp, 0, "x9")?;
+                        self.store_raw_at(disp, 8, "x10")?;
+                    } else {
+                        self.store_raw_x(id, "x9")?;
+                    }
+                    return Ok(());
+                }
+                UnOp::Pos => {
+                    self.copy_slot_to_slot(a, id)?;
+                    return Ok(());
+                }
+                UnOp::Not => {
+                    self.load_wide_halves(a, "x9", "x10")?;
+                    self.line("orr x11, x9, x10");
+                    self.line("cmp x11, #0");
+                    self.line("cset x9, eq");
+                    self.store_raw_x(id, "x9")?;
+                    return Ok(());
+                }
+                UnOp::BitNot => {
+                    self.load_wide_halves(a, "x9", "x10")?;
+                    self.line("mvn x9, x9");
+                    self.line("mvn x10, x10");
+                    if is_wide_int(&ty, self.ctx.structs) {
+                        let disp = self.disp_of(id)?;
+                        self.store_raw_at(disp, 0, "x9")?;
+                        self.store_raw_at(disp, 8, "x10")?;
+                    } else {
+                        self.store_raw_x(id, "x9")?;
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match op {
             UnOp::Neg => {
                 if let Some(bits) = float_bits_of(&aty) {
@@ -1833,7 +2166,11 @@ impl<'a> FnGen<'a> {
         let dfloat = float_bits_of(&dty);
         match kind {
             CastKind::BitCast | CastKind::PtrToInt | CastKind::IntToPtr => {
-                if is_agg(&sty) || is_agg(&dty) {
+                if is_agg(&sty)
+                    || is_agg(&dty)
+                    || is_wide_int(&sty, self.ctx.structs)
+                    || is_wide_int(&dty, self.ctx.structs)
+                {
                     let ssz = slot_size_for(&sty, self.ctx.model, self.ctx.structs) as u64;
                     let dsz = slot_size_for(&dty, self.ctx.model, self.ctx.structs) as u64;
                     let n = ssz.min(dsz);
@@ -1842,6 +2179,15 @@ impl<'a> FnGen<'a> {
                     if n == 8 {
                         self.load_raw_at(sdisp, 0, "x9")?;
                         self.store_raw_at(ddisp, 0, "x9")?;
+                        if dsz > 8 && ssz <= 8 && is_wide_int(&dty, self.ctx.structs) {
+                            self.line("movz x10, #0");
+                            self.store_raw_at(ddisp, 8, "x10")?;
+                        }
+                    } else if n == 16 {
+                        self.load_raw_at(sdisp, 0, "x9")?;
+                        self.load_raw_at(sdisp, 8, "x10")?;
+                        self.store_raw_at(ddisp, 0, "x9")?;
+                        self.store_raw_at(ddisp, 8, "x10")?;
                     } else {
                         self.emit_slot_addr("x10", sdisp);
                         self.emit_slot_addr("x9", ddisp);
@@ -1877,6 +2223,15 @@ impl<'a> FnGen<'a> {
                     return Ok(());
                 }
                 let (dbits, dsigned) = int_kind(&dty, self.ctx.structs).unwrap_or((32, true));
+                if dbits > 64 {
+                    let sdisp = self.disp_of(a)?;
+                    let ddisp = self.disp_of(id)?;
+                    self.load_raw_at(sdisp, 0, "x9")?;
+                    self.load_raw_at(sdisp, 8, "x10")?;
+                    self.store_raw_at(ddisp, 0, "x9")?;
+                    self.store_raw_at(ddisp, 8, "x10")?;
+                    return Ok(());
+                }
                 self.load_raw_x(a, "x9")?;
                 self.emit_canon("x9", dbits.min(64), dsigned);
                 self.store_raw_x(id, "x9")?;
@@ -1887,6 +2242,26 @@ impl<'a> FnGen<'a> {
                 }
                 let (sbits, _) = int_kind(&sty, self.ctx.structs).unwrap_or((32, true));
                 let (dbits, dsigned) = int_kind(&dty, self.ctx.structs).unwrap_or((64, true));
+                if dbits > 64 {
+                    if sbits > 64 {
+                        let sdisp = self.disp_of(a)?;
+                        self.load_raw_at(sdisp, 0, "x9")?;
+                        self.load_raw_at(sdisp, 8, "x10")?;
+                    } else {
+                        self.load_raw_x(a, "x9")?;
+                        if kind == CastKind::ExtS {
+                            self.emit_canon("x9", sbits.min(64), true);
+                            self.line("asr x10, x9, #63");
+                        } else {
+                            self.emit_canon("x9", sbits.min(64), false);
+                            self.line("movz x10, #0");
+                        }
+                    }
+                    let ddisp = self.disp_of(id)?;
+                    self.store_raw_at(ddisp, 0, "x9")?;
+                    self.store_raw_at(ddisp, 8, "x10")?;
+                    return Ok(());
+                }
                 self.load_raw_x(a, "x9")?;
                 let signext = kind == CastKind::ExtS;
                 self.emit_canon("x9", sbits.min(64), signext);
@@ -2010,7 +2385,7 @@ impl<'a> FnGen<'a> {
                 let _ = bits;
             } else if let Some((bits, _)) = int_kind(t, self.ctx.structs) {
                 if bits > 64 {
-                    return Err(self.err("128-bit call argument unsupported yet"));
+                    // 128-bit integer arguments use a pair of GPRs.
                 }
             } else if is_agg(t) {
                 // ok
@@ -2056,7 +2431,7 @@ impl<'a> FnGen<'a> {
                         self.emit_mov_imm("x16", off as u64);
                         self.line("add x16, sp, x16");
                     }
-                    if is_agg(ty) {
+                    if is_agg(ty) || is_wide_int(ty, self.ctx.structs) {
                         let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
                         let sdisp = self.disp_of(arg)?;
                         self.emit_slot_addr("x10", sdisp);
@@ -2096,7 +2471,7 @@ impl<'a> FnGen<'a> {
                 Loc::Gp(r, cnt) => {
                     let ty = &arg_tys[i];
                     let arg = args[i];
-                    if is_agg(ty) {
+                    if is_agg(ty) || is_wide_int(ty, self.ctx.structs) {
                         let disp = self.disp_of(arg)?;
                         self.emit_slot_addr("x16", disp);
                         self.line(&format!("ldr x{}, [x16]", r));
@@ -2222,6 +2597,592 @@ impl<'a> FnGen<'a> {
 
     fn ret_class_of(&self, ty: Type) -> RetClass {
         classify_ret(&ty, self.ctx.structs, self.ctx.model)
+    }
+
+    // -- inline asm --------------------------------------------------------
+
+    fn load_slot_to_reg_self(&mut self, id: ValueId, reg: &str) -> Result<(), String> {
+        let disp = self.disp_of(id)?;
+        let off = -disp;
+        if disp < 0 && off > 0 && off <= 256 && off % 8 == 0 {
+            self.line(&format!("ldur {}, [x29, #-{}]", reg, off));
+        } else {
+            self.emit_slot_addr(reg, disp);
+            self.line(&format!("ldr {}, [{}]", reg, reg));
+        }
+        Ok(())
+    }
+
+    fn pointee_type_of_value(&self, id: ValueId) -> Type {
+        let t = self.val_ty(id);
+        if let TypeKind::Pointer(p) = &t.kind {
+            (**p).clone()
+        } else {
+            Type::int(64, true)
+        }
+    }
+
+    fn asm_const_value(&self, v: ValueId, depth: usize) -> Option<AsmConstVal> {
+        if depth > 16 {
+            return None;
+        }
+        let &(bi, ii) = self.defs.get(&v.0)?;
+        let ins = &self.func.blocks[bi].instrs[ii];
+        match &ins.kind {
+            InstrKind::ConstInt(x) => Some(AsmConstVal::Int(*x)),
+            InstrKind::ConstGlobal(n, a) => Some(AsmConstVal::Sym(n.clone(), *a)),
+            InstrKind::ConstBlockAddr(f, l) => {
+                Some(AsmConstVal::Sym(resolve_block_addr(self.ctx.ir, f, l), 0))
+            }
+            InstrKind::Cast(kind, x) => {
+                let cv = self.asm_const_value(*x, depth + 1)?;
+                if let AsmConstVal::Int(val) = cv {
+                    if let Some((bits, signed)) = int_kind(&ins.ty, self.ctx.structs) {
+                        if bits <= 64 {
+                            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                            let low = (val as u128 as u64) & mask;
+                            let out = if signed && bits < 64 && ((low >> (bits - 1)) & 1) != 0 {
+                                low | !mask
+                            } else {
+                                low
+                            };
+                            let out = match kind {
+                                CastKind::Trunc => out,
+                                CastKind::ExtS => {
+                                    let (sbits, _) = int_kind(&self.val_ty(*x), self.ctx.structs).unwrap_or((bits, true));
+                                    let sb = sbits.min(64);
+                                    let smask = if sb >= 64 { u64::MAX } else { (1u64 << sb) - 1 };
+                                    let s = (val as u128 as u64) & smask;
+                                    let ext = if sb < 64 && ((s >> (sb - 1)) & 1) != 0 { s | !smask } else { s };
+                                    ext & mask
+                                }
+                                CastKind::ExtU => {
+                                    let (sbits, _) = int_kind(&self.val_ty(*x), self.ctx.structs).unwrap_or((bits, false));
+                                    let sb = sbits.min(64);
+                                    let smask = if sb >= 64 { u64::MAX } else { (1u64 << sb) - 1 };
+                                    ((val as u128 as u64) & smask) & mask
+                                }
+                                _ => out,
+                            };
+                            return Some(AsmConstVal::Int(out as i64 as i128));
+                        }
+                    }
+                    return Some(AsmConstVal::Int(val));
+                }
+                Some(cv)
+            }
+            InstrKind::UnOp(UnOp::Pos, x) => self.asm_const_value(*x, depth + 1),
+            InstrKind::UnOp(UnOp::Neg, x) => {
+                if let AsmConstVal::Int(a) = self.asm_const_value(*x, depth + 1)? {
+                    return Some(AsmConstVal::Int(a.wrapping_neg()));
+                }
+                None
+            }
+            InstrKind::UnOp(UnOp::BitNot, x) => {
+                if let AsmConstVal::Int(a) = self.asm_const_value(*x, depth + 1)? {
+                    return Some(AsmConstVal::Int(!a));
+                }
+                None
+            }
+            InstrKind::UnOp(UnOp::Not, x) => {
+                if let AsmConstVal::Int(a) = self.asm_const_value(*x, depth + 1)? {
+                    return Some(AsmConstVal::Int(if a == 0 { 1 } else { 0 }));
+                }
+                None
+            }
+            InstrKind::PtrAdd(a, b) | InstrKind::BinOp(BinOp::Add, a, b) => {
+                match (self.asm_const_value(*a, depth + 1)?, self.asm_const_value(*b, depth + 1)?) {
+                    (AsmConstVal::Sym(n, ad), AsmConstVal::Int(k)) => {
+                        Some(AsmConstVal::Sym(n, ad.wrapping_add(k as i64)))
+                    }
+                    (AsmConstVal::Int(k), AsmConstVal::Sym(n, ad)) => {
+                        Some(AsmConstVal::Sym(n, ad.wrapping_add(k as i64)))
+                    }
+                    (AsmConstVal::Int(x), AsmConstVal::Int(y)) => {
+                        Some(AsmConstVal::Int(x.wrapping_add(y)))
+                    }
+                    _ => None,
+                }
+            }
+            InstrKind::BinOp(op, a, b) => {
+                let av = self.asm_const_value(*a, depth + 1)?;
+                let bv = self.asm_const_value(*b, depth + 1)?;
+                match (av, bv) {
+                    (AsmConstVal::Int(x), AsmConstVal::Int(y)) => {
+                        let (bits, signed) = int_kind(&ins.ty, self.ctx.structs).unwrap_or((64, true));
+                        eval_const_binop(*op, x, y, bits.min(64), signed)
+                            .map(AsmConstVal::Int)
+                    }
+                    (AsmConstVal::Sym(n, ad), AsmConstVal::Int(k)) if *op == BinOp::Sub => {
+                        Some(AsmConstVal::Sym(n, ad.wrapping_sub(k as i64)))
+                    }
+                    (AsmConstVal::Sym(n, ad), AsmConstVal::Int(k)) if *op == BinOp::Add => {
+                        Some(AsmConstVal::Sym(n, ad.wrapping_add(k as i64)))
+                    }
+                    _ => None,
+                }
+            }
+            InstrKind::Call { callee, args, .. } => {
+                let (name, 0) = self.const_global_of(*callee)? else {
+                    return None;
+                };
+                let key = name.strip_prefix("@builtin.")?;
+                if args.len() != 1 {
+                    return None;
+                }
+                let AsmConstVal::Int(v0) = self.asm_const_value(args[0], depth + 1)? else {
+                    return None;
+                };
+                let aty = self.val_ty(args[0]);
+                let bits = int_kind(&aty, self.ctx.structs).map(|(b, _)| b).unwrap_or(64).min(64);
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let u = (v0 as u64) & mask;
+                let base = key.strip_suffix("ll").unwrap_or(key);
+                let base = base.strip_suffix('l').unwrap_or(base);
+                let r: u64 = match base {
+                    "clz" => {
+                        if u == 0 {
+                            bits as u64
+                        } else {
+                            (u.leading_zeros() as u64).saturating_sub(64 - bits as u64)
+                        }
+                    }
+                    "ctz" => {
+                        if u == 0 {
+                            bits as u64
+                        } else {
+                            u.trailing_zeros() as u64
+                        }
+                    }
+                    "ffs" => {
+                        if u == 0 {
+                            0
+                        } else {
+                            u.trailing_zeros() as u64 + 1
+                        }
+                    }
+                    "popcount" => u.count_ones() as u64,
+                    "parity" => (u.count_ones() & 1) as u64,
+                    "bswap" => match bits {
+                        64 => u64::from(u).swap_bytes(),
+                        32 => (u as u32).swap_bytes() as u64,
+                        16 => (u as u16).swap_bytes() as u64,
+                        _ => ((u as u8).swap_bytes()) as u64,
+                    },
+                    "expect" | "launder" | "assume_aligned" => u,
+                    "object_size" => u64::MAX,
+                    _ => return None,
+                };
+                Some(AsmConstVal::Int(r as i64 as i128))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_inline_asm(
+        &mut self,
+        _ins: &Instr,
+        template: &str,
+        outputs: &[crate::ir::AsmOut],
+        inputs: &[(String, Option<String>, ValueId)],
+        clobbers: &[String],
+        targets: &[(String, BlockId)],
+    ) -> Result<(), String> {
+        let n_out = outputs.len();
+        if n_out > inputs.len() {
+            return Err(self.err("inline asm output temps missing"));
+        }
+        let aux_temps: Vec<ValueId> = inputs[..n_out].iter().map(|x| x.2).collect();
+        let real_inputs: &[(String, Option<String>, ValueId)] = &inputs[n_out..];
+
+        // Clobbered register sets.
+        let mut gp_clob = [false; 32];
+        let mut simd_clob = [false; 32];
+        for c in clobbers {
+            if let Some((is_simd, num)) = parse_asm_clobber(c) {
+                if num < 32 {
+                    if is_simd {
+                        simd_clob[num] = true;
+                    } else {
+                        gp_clob[num] = true;
+                    }
+                }
+            }
+        }
+
+        struct Op {
+            is_out: bool,
+            constraint: String,
+            name: Option<String>,
+            val: Option<ValueId>,
+            ty: Type,
+            kind: K,
+            tie: Option<usize>,
+            reg: Option<usize>,
+            base: Option<usize>,
+            imm: Option<String>,
+            plus: bool,
+        }
+        let mut ops: Vec<Op> = Vec::new();
+        for (i, o) in outputs.iter().enumerate() {
+            let tmp = aux_temps[i];
+            let ty = self.pointee_type_of_value(tmp);
+            let (kind, tie) = classify_asm_constraint(&o.constraint);
+            ops.push(Op {
+                is_out: true,
+                constraint: o.constraint.clone(),
+                name: o.name.clone(),
+                val: Some(tmp),
+                ty,
+                kind,
+                tie,
+                reg: None,
+                base: None,
+                imm: None,
+                plus: o.constraint.contains('+'),
+            });
+        }
+        for (c, n, v) in real_inputs.iter() {
+            let ty = self.val_ty(*v);
+            let (mut kind, tie) = classify_asm_constraint(c);
+            if let Some(d) = tie {
+                if d < n_out {
+                    kind = ops[d].kind;
+                }
+            }
+            let plus = c.contains('+');
+            ops.push(Op {
+                is_out: false,
+                constraint: c.clone(),
+                name: n.clone(),
+                val: Some(*v),
+                ty,
+                kind,
+                tie,
+                reg: None,
+                base: None,
+                imm: None,
+                plus,
+            });
+        }
+        // Immediate operands needing literal text. For mixed constraints
+        // like "Ir", prefer the immediate alternative when the operand is a
+        // constant that fits (matching GCC; also required when the template
+        // compares against a 64-bit register without width modifiers).
+        for i in n_out..ops.len() {
+            if ops[i].tie.is_some() {
+                continue;
+            }
+            let c = ops[i].constraint.clone();
+            let has_r = c.contains('r') || c.contains('k');
+            let has_mem = c.chars().any(|ch| matches!(ch, 'm' | 'o' | 'V' | 'Q' | 'p'));
+            let has_imm = c
+                .chars()
+                .any(|ch| matches!(ch, 'i' | 'n' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'S'));
+            if ops[i].kind == K::Imm || (has_r && has_imm && !c.contains('w') && !has_mem) {
+                let v = ops[i].val.unwrap();
+                let cv = self.asm_const_value(v, 0);
+                if let Some(cv) = cv {
+                    if asm_imm_constraint_ok(&c, &cv) {
+                        let txt = match cv {
+                            AsmConstVal::Int(x) => format!("{}", x),
+                            AsmConstVal::Sym(n, a) => {
+                                if a == 0 {
+                                    n
+                                } else if a > 0 {
+                                    format!("{}+{}", n, a)
+                                } else {
+                                    format!("{}{}", n, a)
+                                }
+                            }
+                        };
+                        ops[i].kind = K::Imm;
+                        ops[i].imm = Some(txt);
+                        continue;
+                    }
+                }
+                if ops[i].kind == K::Imm {
+                    if has_r {
+                        ops[i].kind = K::Gp;
+                    } else {
+                        return Err(self.err(format!(
+                            "inline asm immediate constraint '{}' requires a constant operand",
+                            ops[i].constraint
+                        )));
+                    }
+                }
+            }
+        }
+        // Allocate GP / SIMD registers.
+        let mut gp_used = [false; 32];
+        let mut simd_used = [false; 32];
+        for i in 0..ops.len() {
+            // tied input to an output register / class
+            if !ops[i].is_out {
+                if let Some(d) = ops[i].tie {
+                    if d < n_out {
+                        ops[i].reg = ops[d].reg;
+                        ops[i].kind = ops[d].kind;
+                        if ops[i].reg.is_some() {
+                            continue;
+                        }
+                    }
+                }
+            }
+            match ops[i].kind {
+                K::Gp => {
+                    let mut chosen = None;
+                    for r in (0..=15usize).chain(19..=28usize) {
+                        if !gp_used[r] && !gp_clob[r] {
+                            chosen = Some(r);
+                            break;
+                        }
+                    }
+                    // Prefer caller-saved even if it means overlapping nothing.
+                    let r = chosen.ok_or_else(|| self.err("inline asm: out of GP registers"))?;
+                    if r >= 19 {
+                        return Err(self.err("inline asm: needs callee-saved GP register (unsupported)"));
+                    }
+                    gp_used[r] = true;
+                    ops[i].reg = Some(r);
+                }
+                K::Simd => {
+                    let mut chosen = None;
+                    for r in (0..=7usize).chain(16..=31usize) {
+                        if !simd_used[r] && !simd_clob[r] {
+                            chosen = Some(r);
+                            break;
+                        }
+                    }
+                    let r = chosen.ok_or_else(|| self.err("inline asm: out of SIMD registers"))?;
+                    simd_used[r] = true;
+                    ops[i].reg = Some(r);
+                }
+                _ => {}
+            }
+        }
+        // Allocate base registers for memory/address operands.
+        let mut base_used = [false; 32];
+        for b in [16usize, 17] {
+            if gp_clob[b] {
+                base_used[b] = true;
+            }
+        }
+        for i in 0..ops.len() {
+            if ops[i].kind != K::Mem {
+                continue;
+            }
+            let mut chosen = None;
+            for r in [16usize, 17] {
+                if !gp_clob[r] && !base_used[r] && !gp_used[r] {
+                    chosen = Some(r);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                for r in 0..=15usize {
+                    if !gp_clob[r] && !gp_used[r] && !base_used[r] {
+                        chosen = Some(r);
+                        break;
+                    }
+                }
+            }
+            let r = chosen.ok_or_else(|| self.err("inline asm: out of base registers"))?;
+            base_used[r] = true;
+            ops[i].base = Some(r);
+        }
+
+        // Load register input operands.
+        for i in n_out..ops.len() {
+            let kind = ops[i].kind;
+            let Some(v) = ops[i].val else { continue };
+            match kind {
+                K::Gp => {
+                    if let Some(r) = ops[i].reg {
+                        // Skip loading if this input shares a register with a
+                        // '+' output whose initial value is loaded from the temp.
+                        let tied_to_plus = ops[i]
+                            .tie
+                            .map(|d| d < n_out && ops[d].plus)
+                            .unwrap_or(false);
+                        if !tied_to_plus {
+                            self.load_slot_to_reg_self(v, &format!("x{}", r))?;
+                        }
+                    }
+                }
+                K::Simd => {
+                    if let Some(r) = ops[i].reg {
+                        let sz = asm_simd_size(&ops[i].ty, self.ctx.model, self.ctx.structs);
+                        let disp = self.disp_of(v)?;
+                        self.emit_slot_addr("x16", disp);
+                        let op = match sz {
+                            4 => "ldr s",
+                            8 => "ldr d",
+                            16 => "ldr q",
+                            _ => return Err(self.err("inline asm: unsupported SIMD operand size")),
+                        };
+                        self.line(&format!("{}{}, [x16]", op, r));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Load '+' output initial values from their temp storage.
+        for i in 0..n_out {
+            if !ops[i].plus || ops[i].kind == K::Mem || ops[i].kind == K::Imm {
+                continue;
+            }
+            let Some(aux) = ops[i].val else { continue };
+            let Some(r) = ops[i].reg else { continue };
+            self.load_slot_to_reg_self(aux, "x16")?;
+            match ops[i].kind {
+                K::Gp => {
+                    let w = asm_scalar_width(&ops[i].ty, self.ctx.model, self.ctx.structs);
+                    match w {
+                        1 => self.line(&format!("ldrb w{}, [x16]", r)),
+                        2 => self.line(&format!("ldrh w{}, [x16]", r)),
+                        4 => self.line(&format!("ldr w{}, [x16]", r)),
+                        _ => self.line(&format!("ldr x{}, [x16]", r)),
+                    }
+                }
+                K::Simd => {
+                    let sz = asm_simd_size(&ops[i].ty, self.ctx.model, self.ctx.structs);
+                    let op = match sz {
+                        4 => "ldr s",
+                        8 => "ldr d",
+                        16 => "ldr q",
+                        _ => return Err(self.err("inline asm: unsupported SIMD output size")),
+                    };
+                    self.line(&format!("{}{}, [x16]", op, r));
+                }
+                _ => {}
+            }
+        }
+        // Load memory operand base addresses last (they must survive the template).
+        for i in 0..ops.len() {
+            if ops[i].kind != K::Mem {
+                continue;
+            }
+            let v = self
+                .asm_mem_addr
+                .get(&(_ins.id.0, i))
+                .copied()
+                .or(ops[i].val)
+                .ok_or_else(|| self.err("inline asm: memory operand without address"))?;
+            let Some(b) = ops[i].base else {
+                return Err(self.err("inline asm: memory operand without base"));
+            };
+            self.load_slot_to_reg_self(v, &format!("x{}", b))?;
+        }
+
+        // Substitute template.
+        let label_map: Vec<(String, String)> = targets
+            .iter()
+            .map(|(n, b)| (n.clone(), self.block_label(b.0)))
+            .collect();
+        let mut texts: Vec<AsmOpText> = Vec::with_capacity(ops.len());
+        for op in &ops {
+            let mut t = AsmOpText::default();
+            match op.kind {
+                K::Gp => {
+                    let r = op.reg.unwrap_or(0);
+                    let is_x = gp_default_x(&op.ty, self.ctx.structs);
+                    t.x = format!("x{}", r);
+                    t.w = format!("w{}", r);
+                    t.plain = if is_x { t.x.clone() } else { t.w.clone() };
+                    t.c = t.plain.clone();
+                    t.a = format!("[x{}]", r);
+                }
+                K::Simd => {
+                    let r = op.reg.unwrap_or(0);
+                    let ty = &op.ty;
+                    let plain = if is_agg(ty) {
+                        format!("v{}", r)
+                    } else if float_bits_of(ty) == Some(32) {
+                        format!("s{}", r)
+                    } else if float_bits_of(ty) == Some(64) {
+                        format!("d{}", r)
+                    } else {
+                        format!("v{}", r)
+                    };
+                    t.plain = plain.clone();
+                    t.w = plain.clone();
+                    t.x = plain.clone();
+                    t.c = plain.clone();
+                    t.a = plain;
+                }
+                K::Mem => {
+                    let b = op.base.unwrap_or(16);
+                    let s = format!("[x{}]", b);
+                    t.plain = s.clone();
+                    t.a = s.clone();
+                    t.w = s.clone();
+                    t.x = s;
+                    t.c = String::new();
+                }
+                K::Imm => {
+                    let s = op.imm.clone().unwrap_or_default();
+                    t.plain = s.clone();
+                    t.c = s.clone();
+                    t.w = s.clone();
+                    t.x = s.clone();
+                    t.a = s;
+                }
+            }
+            texts.push(t);
+        }
+        let names: Vec<Option<String>> = ops.iter().map(|o| o.name.clone()).collect();
+        let substituted = substitute_asm_template(
+            template,
+            &texts,
+            &names,
+            &label_map,
+            n_out + real_inputs.len(),
+            &mut self.label_counter,
+        )?;
+        for line in substituted.lines() {
+            self.out.push_str(line);
+            self.out.push('\n');
+        }
+        if !substituted.ends_with('\n') {
+            self.out.push('\n');
+        }
+
+        // Store register outputs back into their temp memory.
+        for i in 0..n_out {
+            if ops[i].plus && ops[i].kind == K::Mem {
+                continue;
+            }
+            match ops[i].kind {
+                K::Gp => {
+                    let Some(aux) = ops[i].val else { continue };
+                    let Some(r) = ops[i].reg else { continue };
+                    self.load_slot_to_reg_self(aux, "x16")?;
+                    let w = asm_scalar_width(&ops[i].ty, self.ctx.model, self.ctx.structs);
+                    match w {
+                        1 => self.line(&format!("strb w{}, [x16]", r)),
+                        2 => self.line(&format!("strh w{}, [x16]", r)),
+                        4 => self.line(&format!("str w{}, [x16]", r)),
+                        _ => self.line(&format!("str x{}, [x16]", r)),
+                    }
+                }
+                K::Simd => {
+                    let Some(aux) = ops[i].val else { continue };
+                    let Some(r) = ops[i].reg else { continue };
+                    self.load_slot_to_reg_self(aux, "x16")?;
+                    let sz = asm_simd_size(&ops[i].ty, self.ctx.model, self.ctx.structs);
+                    let op = match sz {
+                        4 => "str s",
+                        8 => "str d",
+                        16 => "str q",
+                        _ => return Err(self.err("inline asm: unsupported SIMD output size")),
+                    };
+                    self.line(&format!("{}{}, [x16]", op, r));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn emit_builtin(&mut self, key: &str, ins: &Instr, args: &[ValueId]) -> Result<(), String> {
@@ -2697,6 +3658,485 @@ impl<'a> FnGen<'a> {
         self.store_raw_x(id, "x15")?;
         Ok(())
     }
+}
+
+fn count_value_uses(func: &IrFunction) -> HashMap<u32, u32> {
+    let mut uses: HashMap<u32, u32> = HashMap::new();
+    let mut add = |v: ValueId, uses: &mut HashMap<u32, u32>| {
+        *uses.entry(v.0).or_insert(0) += 1;
+    };
+    for b in &func.blocks {
+        for ins in &b.instrs {
+            match &ins.kind {
+                InstrKind::BinOp(_, a, b) | InstrKind::PtrAdd(a, b) => {
+                    add(*a, &mut uses);
+                    add(*b, &mut uses);
+                }
+                InstrKind::UnOp(_, a) | InstrKind::Cast(_, a) | InstrKind::Load { ptr: a } => {
+                    add(*a, &mut uses)
+                }
+                InstrKind::Store { ptr, val } => {
+                    add(*ptr, &mut uses);
+                    add(*val, &mut uses);
+                }
+                InstrKind::Call { callee, args, sizes, chain, .. } => {
+                    add(*callee, &mut uses);
+                    for a in args {
+                        add(*a, &mut uses);
+                    }
+                    for s in sizes.iter().flatten() {
+                        add(*s, &mut uses);
+                    }
+                    if let Some(c) = chain {
+                        add(*c, &mut uses);
+                    }
+                }
+                InstrKind::Phi { incoming } => {
+                    for (v, _) in incoming {
+                        add(*v, &mut uses);
+                    }
+                }
+                InstrKind::Alloca { count: Some(c) } => add(*c, &mut uses),
+                InstrKind::Select { cond, a, b } => {
+                    add(*cond, &mut uses);
+                    add(*a, &mut uses);
+                    add(*b, &mut uses);
+                }
+                InstrKind::VaStart { ap, .. } => add(*ap, &mut uses),
+                InstrKind::VaCopy { dst, src } => {
+                    add(*dst, &mut uses);
+                    add(*src, &mut uses);
+                }
+                InstrKind::VaEnd { ap } | InstrKind::SaveRsp { slot: ap } | InstrKind::RestoreRsp { slot: ap } => {
+                    add(*ap, &mut uses)
+                }
+                InstrKind::VaArg { ap, size } => {
+                    add(*ap, &mut uses);
+                    if let Some(s) = size {
+                        add(*s, &mut uses);
+                    }
+                }
+                InstrKind::AggCopyFromValue { dst, src, size } => {
+                    add(*dst, &mut uses);
+                    add(*src, &mut uses);
+                    if let Some(s) = size {
+                        add(*s, &mut uses);
+                    }
+                }
+                InstrKind::AtomicLoad { ptr, .. } => add(*ptr, &mut uses),
+                InstrKind::AtomicStore { ptr, val, .. } => {
+                    add(*ptr, &mut uses);
+                    add(*val, &mut uses);
+                }
+                InstrKind::AtomicRmw { ptr, val, .. } => {
+                    add(*ptr, &mut uses);
+                    add(*val, &mut uses);
+                }
+                InstrKind::AtomicCmpXchg { ptr, expected_ptr, new_val, .. } => {
+                    add(*ptr, &mut uses);
+                    add(*expected_ptr, &mut uses);
+                    add(*new_val, &mut uses);
+                }
+                InstrKind::InlineAsm { inputs, .. } => {
+                    for (_, _, v) in inputs {
+                        add(*v, &mut uses);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Terminator::CondBr { cond, .. } => add(*cond, &mut uses),
+            Terminator::Switch { val, .. } => add(*val, &mut uses),
+            Terminator::Ret(Some(v)) => add(*v, &mut uses),
+            _ => {}
+        }
+    }
+    uses
+}
+
+fn eval_const_binop(op: BinOp, a: i128, b: i128, bits: u32, signed: bool) -> Option<i128> {
+    let bits = bits.max(1).min(64);
+    let mask: u64 = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let ua = (a as u64) & mask;
+    let ub = (b as u64) & mask;
+    let sext = |u: u64| -> i128 {
+        if signed && bits < 64 && ((u >> (bits - 1)) & 1) != 0 {
+            (u as i128) - (1i128 << bits)
+        } else {
+            u as i128
+        }
+    };
+    let sa = sext(ua);
+    let sb = sext(ub);
+    let raw: u64 = match op {
+        BinOp::Add => ua.wrapping_add(ub) & mask,
+        BinOp::Sub => ua.wrapping_sub(ub) & mask,
+        BinOp::Mul => ua.wrapping_mul(ub) & mask,
+        BinOp::Div => {
+            if ub == 0 {
+                return None;
+            }
+            if signed {
+                (sa / sb) as u64 & mask
+            } else {
+                ((ua as u128) / (ub as u128)) as u64 & mask
+            }
+        }
+        BinOp::Mod => {
+            if ub == 0 {
+                return None;
+            }
+            if signed {
+                (sa % sb) as u64 & mask
+            } else {
+                ((ua as u128) % (ub as u128)) as u64 & mask
+            }
+        }
+        BinOp::Shl => {
+            if bits >= 64 {
+                ua.wrapping_shl((ub & 63) as u32) & mask
+            } else {
+                ua.wrapping_shl(ub as u32) & mask
+            }
+        }
+        BinOp::Shr => {
+            if signed {
+                (sa >> (ub as u32 & 127)) as u64 & mask
+            } else {
+                let sh = if bits >= 64 { ub & 63 } else { ub & (bits as u64 - 1) };
+                (ua as u128 >> sh) as u64 & mask
+            }
+        }
+        BinOp::BitAnd => ua & ub,
+        BinOp::BitOr => ua | ub,
+        BinOp::BitXor => ua ^ ub,
+        BinOp::Lt => (sa < sb) as u64,
+        BinOp::Gt => (sa > sb) as u64,
+        BinOp::Le => (sa <= sb) as u64,
+        BinOp::Ge => (sa >= sb) as u64,
+        BinOp::Eq => (ua == ub) as u64,
+        BinOp::Ne => (ua != ub) as u64,
+        BinOp::LogAnd => ((ua != 0) && (ub != 0)) as u64,
+        BinOp::LogOr => ((ua != 0) || (ub != 0)) as u64,
+    };
+    let canon = if signed && bits < 64 && ((raw >> (bits - 1)) & 1) != 0 {
+        raw | !mask
+    } else {
+        raw
+    };
+    Some(canon as i64 as i128)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum K {
+    Gp,
+    Simd,
+    Mem,
+    Imm,
+}
+
+#[derive(Clone, Debug)]
+enum AsmConstVal {
+    Int(i128),
+    Sym(String, i64),
+}
+
+#[derive(Clone, Debug, Default)]
+struct AsmOpText {
+    plain: String,
+    w: String,
+    x: String,
+    c: String,
+    a: String,
+}
+
+fn parse_asm_clobber(c: &str) -> Option<(bool, usize)> {
+    let s = c.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "lr" => return Some((false, 30)),
+        "fp" => return Some((false, 29)),
+        "sp" => return Some((false, 31)),
+        "ip0" => return Some((false, 16)),
+        "ip1" => return Some((false, 17)),
+        "cc" | "memory" | "fpsr" | "fpcr" | "nzcv" => return None,
+        _ => {}
+    }
+    let mut it = s.chars();
+    let p = it.next()?;
+    let rest: String = it.collect();
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = rest.parse().ok()?;
+    match p {
+        'x' | 'w' if n <= 30 => Some((false, n)),
+        'v' | 'q' | 'd' | 's' if n <= 31 => Some((true, n)),
+        _ => None,
+    }
+}
+
+fn classify_asm_constraint(c: &str) -> (K, Option<usize>) {
+    let mut tie: Option<usize> = None;
+    for alt in c.split(',') {
+        let core: String = alt
+            .chars()
+            .filter(|ch| !matches!(ch, '=' | '+' | '&' | '%' | '*' | '?'))
+            .collect();
+        if core.is_empty() {
+            continue;
+        }
+        if core.chars().all(|ch| ch.is_ascii_digit()) {
+            if let Ok(n) = core.parse::<usize>() {
+                if tie.is_none() {
+                    tie = Some(n);
+                }
+            }
+            continue;
+        }
+        if core.contains('r') || core.contains('k') {
+            return (K::Gp, tie);
+        }
+        if core.contains('w') {
+            return (K::Simd, tie);
+        }
+        if core.chars().any(|ch| matches!(ch, 'm' | 'o' | 'V' | 'Q' | 'p')) {
+            return (K::Mem, tie);
+        }
+        if core
+            .chars()
+            .any(|ch| matches!(ch, 'i' | 'n' | 'I' | 'J' | 'K' | 'L' | 'M' | 'N' | 'S'))
+        {
+            return (K::Imm, tie);
+        }
+        if core.contains('Z') || core.contains('g') {
+            return (K::Gp, tie);
+        }
+    }
+    if let Some(d) = tie {
+        return (K::Gp, Some(d));
+    }
+    (K::Gp, None)
+}
+
+fn asm_imm_constraint_ok(c: &str, cv: &AsmConstVal) -> bool {
+    let core: String = c
+        .chars()
+        .filter(|ch| !matches!(ch, '=' | '+' | '&' | '%' | '*' | '?'))
+        .collect();
+    let mut any_checked = false;
+    for ch in core.chars() {
+        match ch {
+            'i' => {
+                any_checked = true;
+                if matches!(cv, AsmConstVal::Int(_) | AsmConstVal::Sym(_, _)) {
+                    return true;
+                }
+            }
+            'n' => {
+                any_checked = true;
+                if matches!(cv, AsmConstVal::Int(_)) {
+                    return true;
+                }
+            }
+            'I' => {
+                any_checked = true;
+                if let AsmConstVal::Int(v) = cv {
+                    if *v >= 0 && *v <= 4095 {
+                        return true;
+                    }
+                }
+            }
+            'J' => {
+                any_checked = true;
+                if let AsmConstVal::Int(v) = cv {
+                    if *v >= -4096 && *v <= 4095 {
+                        return true;
+                    }
+                }
+            }
+            'K' => {
+                any_checked = true;
+                if let AsmConstVal::Int(v) = cv {
+                    if super::encode::logical_imm_bits((*v as u32) as u64, false).is_some() {
+                        return true;
+                    }
+                }
+            }
+            'L' => {
+                any_checked = true;
+                if let AsmConstVal::Int(v) = cv {
+                    if super::encode::logical_imm_bits(*v as u64, true).is_some() {
+                        return true;
+                    }
+                }
+            }
+            'M' | 'N' => {
+                any_checked = true;
+                if let AsmConstVal::Int(v) = cv {
+                    if *v >= 0 && *v <= 65535 {
+                        return true;
+                    }
+                }
+            }
+            'S' => {
+                any_checked = true;
+                if matches!(cv, AsmConstVal::Sym(_, _)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = any_checked;
+    false
+}
+
+fn gp_default_x(ty: &Type, structs: &StructTable) -> bool {
+    if ty.is_pointer() {
+        return true;
+    }
+    if let Some((bits, _)) = int_kind(ty, structs) {
+        return bits >= 64;
+    }
+    true
+}
+
+fn asm_scalar_width(ty: &Type, model: &DataModel, structs: &StructTable) -> usize {
+    if let Some(bits) = float_bits_of(ty) {
+        return (bits / 8) as usize;
+    }
+    if let Some((bits, _)) = int_kind(ty, structs) {
+        return ((bits / 8) as usize).clamp(1, 8);
+    }
+    if is_agg(ty) {
+        let s = type_size(ty, model, structs);
+        return s.clamp(1, 8);
+    }
+    8
+}
+
+fn asm_simd_size(ty: &Type, model: &DataModel, structs: &StructTable) -> usize {
+    if is_agg(ty) {
+        let s = type_size(ty, model, structs);
+        if s <= 4 {
+            4
+        } else if s <= 8 {
+            8
+        } else {
+            16
+        }
+    } else if let Some(bits) = float_bits_of(ty) {
+        if bits == 32 {
+            4
+        } else {
+            8
+        }
+    } else {
+        16
+    }
+}
+
+fn substitute_asm_template(
+    template: &str,
+    texts: &[AsmOpText],
+    names: &[Option<String>],
+    labels: &[(String, String)],
+    total_operands: usize,
+    label_counter: &mut usize,
+) -> Result<String, String> {
+    let chars: Vec<char> = template.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch != '%' || i + 1 >= chars.len() {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let next = chars[i + 1];
+        if next == '%' {
+            out.push('%');
+            i += 2;
+            continue;
+        }
+        if next == '=' {
+            *label_counter += 1;
+            out.push_str(&format!(".Lasm_{}", *label_counter));
+            i += 2;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut modifier: Option<char> = None;
+        if chars[j].is_ascii_alphabetic() {
+            modifier = Some(chars[j]);
+            j += 1;
+        }
+        let mut idx: Option<usize> = None;
+        let mut name: Option<String> = None;
+        if j < chars.len() && chars[j] == '[' {
+            let mut k = j + 1;
+            let mut nm = String::new();
+            while k < chars.len() && chars[k] != ']' {
+                nm.push(chars[k]);
+                k += 1;
+            }
+            if k < chars.len() {
+                name = Some(nm.trim().to_string());
+                j = k + 1;
+            }
+        } else if j < chars.len() && chars[j].is_ascii_digit() {
+            let mut n = 0usize;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                n = n * 10 + (chars[j] as usize - '0' as usize);
+                j += 1;
+            }
+            idx = Some(n);
+        } else {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        if modifier == Some('l') {
+            let target: Option<&str> = if let Some(n) = idx {
+                n.checked_sub(total_operands)
+                    .and_then(|li| labels.get(li))
+                    .map(|(_, t)| t.as_str())
+            } else if let Some(nm) = &name {
+                labels.iter().find(|(n, _)| n == nm).map(|(_, t)| t.as_str())
+            } else {
+                None
+            };
+            if let Some(t) = target {
+                out.push_str(t);
+            }
+            i = j;
+            continue;
+        }
+        let oi: Option<usize> = if let Some(n) = idx {
+            Some(n)
+        } else if let Some(nm) = &name {
+            names.iter().position(|n| n.as_deref() == Some(nm.as_str()))
+        } else {
+            None
+        };
+        let Some(oi) = oi else {
+            i = j;
+            continue;
+        };
+        if let Some(t) = texts.get(oi) {
+            match modifier {
+                Some('w') => out.push_str(&t.w),
+                Some('x') => out.push_str(&t.x),
+                Some('c') => out.push_str(&t.c),
+                Some('a') => out.push_str(&t.a),
+                _ => out.push_str(&t.plain),
+            }
+        }
+        i = j;
+    }
+    Ok(out)
 }
 
 fn map_const_reg(name: &str) -> Result<Option<String>, String> {

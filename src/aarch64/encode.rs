@@ -258,7 +258,7 @@ impl<'a> CExpr<'a> {
             } else if self.i + 1 < self.b.len() && self.b[self.i] == b'>' && self.b[self.i + 1] == b'>' {
                 self.i += 2;
                 let sh = self.adds()?;
-                v = v >> (sh as u32 & 63);
+                v = ((v as u64) >> (sh as u32 & 63)) as i64;
             } else {
                 break;
             }
@@ -309,6 +309,10 @@ impl<'a> CExpr<'a> {
             b'~' => {
                 self.i += 1;
                 Some(!self.unary()?)
+            }
+            b'!' => {
+                self.i += 1;
+                Some(if self.unary()? == 0 { 1 } else { 0 })
             }
             b'(' => {
                 self.i += 1;
@@ -690,11 +694,20 @@ fn enc_addsub_imm(m: &str, ops: &[String]) -> R<Encoded> {
         return Err(format!("{}: unsupported relocation modifier '{}'", m, imm_txt));
     }
     let imm = parse_imm(imm_txt)?;
-    if imm < 0 || imm > 4095 {
+    let mut imm12 = imm;
+    if sh == 0 && imm > 4095 {
+        if imm >= 0 && imm % 4096 == 0 && imm / 4096 <= 4095 {
+            sh = 1;
+            imm12 = imm / 4096;
+        } else {
+            return Err(format!("{}: immediate {} out of range", m, imm));
+        }
+    }
+    if imm12 < 0 || imm12 > 4095 {
         return Err(format!("{}: immediate {} out of range", m, imm));
     }
     let word = sf | (op << 30) | (s << 29) | 0x1100_0000 | (sh << 22)
-        | ((imm as u32) << 10) | ((rn.num() as u32) << 5) | rd.num() as u32;
+        | ((imm12 as u32) << 10) | ((rn.num() as u32) << 5) | rd.num() as u32;
     Ok(Encoded::plain(word))
 }
 
@@ -809,13 +822,14 @@ fn enc_logical(m: &str, ops: &[String]) -> R<Encoded> {
         return Err(format!("{}: expected 3 operands", m));
     }
     let rhs = ops[2].trim();
-    let third_is_imm = !invert && (rhs.starts_with('#') || eval_const(rhs).is_some());
+    let third_is_imm = rhs.starts_with('#') || eval_const(rhs).is_some();
     if third_is_imm {
         if ops.len() > 3 {
             return Err(format!("{}: unexpected extra operand", m));
         }
         let v = parse_imm(rhs)?;
-        let fields = logical_imm_bits(v as u64, rd.is64())
+        let enc_v = if invert { !v } else { v };
+        let fields = logical_imm_bits(enc_v as u64, rd.is64())
             .ok_or_else(|| format!("{}: immediate {} cannot be encoded as logical immediate", m, v))?;
         let word = sf | (base_opc << 29) | 0x1200_0000 | fields
             | ((rn.num() as u32) << 5) | rd.num() as u32;
@@ -888,7 +902,35 @@ fn enc_cmp(m: &str, ops: &[String]) -> R<Encoded> {
     enc_addsub_reg(ins, &regops, true)
 }
 
+fn parse_v_arr(s: &str) -> Option<(u8, bool)> {
+    let t = s.trim().to_ascii_lowercase();
+    let rest = t.strip_prefix('v')?;
+    let dot = rest.find('.')?;
+    let n: u8 = rest[..dot].parse().ok()?;
+    if n > 31 {
+        return None;
+    }
+    let q = match &rest[dot + 1..] {
+        "8b" => false,
+        "16b" => true,
+        _ => return None,
+    };
+    Some((n, q))
+}
+
 fn enc_mov(m: &str, ops: &[String]) -> R<Encoded> {
+    if ops.len() == 2 {
+        if let (Some((rd, qd)), Some((rn, qn))) = (parse_v_arr(&ops[0]), parse_v_arr(&ops[1])) {
+            if qd != qn {
+                return Err(format!("{}: vector arrangement mismatch", m));
+            }
+            let word = (if qd { 0x4ea0_1c00u32 } else { 0x0ea0_1c00u32 })
+                | ((rn as u32) << 16)
+                | ((rn as u32) << 5)
+                | rd as u32;
+            return Ok(Encoded::plain(word));
+        }
+    }
     if ops.len() < 2 {
         return Err(format!("{}: expected 2 operands", m));
     }
@@ -1042,12 +1084,16 @@ fn enc_movw(m: &str, ops: &[String]) -> R<Encoded> {
             "abs_g2" => (32, false, |s, nc| FixKind::MovwUabs { shift: s, nc }),
             "abs_g2_nc" => (32, true, |s, nc| FixKind::MovwUabs { shift: s, nc }),
             "abs_g3" => (48, true, |s, nc| FixKind::MovwUabs { shift: s, nc }),
+            "abs_g0_s" => (0, false, |s, _nc| FixKind::MovwSabs { shift: s }),
+            "abs_g1_s" => (16, false, |s, _nc| FixKind::MovwSabs { shift: s }),
+            "abs_g2_s" => (32, false, |s, _nc| FixKind::MovwSabs { shift: s }),
             "prel_g0" => (0, false, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             "prel_g0_nc" => (0, true, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             "prel_g1" => (16, false, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             "prel_g1_nc" => (16, true, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             "prel_g2" => (32, false, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             "prel_g2_nc" => (32, true, |s, nc| FixKind::MovwPrel { shift: s, nc }),
+            "prel_g3" => (48, true, |s, nc| FixKind::MovwPrel { shift: s, nc }),
             _ => return Err(format!("{}: unsupported relocation modifier ':{}:'", m, name)),
         };
         // keyword variable kept for clarity/unused warnings
@@ -2225,6 +2271,63 @@ fn index_option(kw: &str, amount: u32, idx: Reg, size_log2: u32) -> R<(u32, u32)
     }
 }
 
+fn enc_crc32(m: &str, ops: &[String]) -> R<Encoded> {
+    if ops.len() != 3 {
+        return Err(format!("{}: expected 3 operands", m));
+    }
+    let rd = expect_reg(&ops[0])?;
+    let rn = expect_reg(&ops[1])?;
+    let rm = expect_reg(&ops[2])?;
+    if !matches!(rd, Reg::W(_)) || !matches!(rn, Reg::W(_)) {
+        return Err(format!("{}: destination and first source must be W registers", m));
+    }
+    let (opc, is_x) = match m {
+        "crc32b" => (0u32, false),
+        "crc32h" => (1, false),
+        "crc32w" => (2, false),
+        "crc32x" => (3, true),
+        "crc32cb" => (4, false),
+        "crc32ch" => (5, false),
+        "crc32cw" => (6, false),
+        "crc32cx" => (7, true),
+        _ => return Err(format!("{}: bad crc32 mnemonic", m)),
+    };
+    if is_x {
+        if !matches!(rm, Reg::X(_)) {
+            return Err(format!("{}: third source must be an X register", m));
+        }
+    } else if !matches!(rm, Reg::W(_)) {
+        return Err(format!("{}: third source must be a W register", m));
+    }
+    let word = (if is_x { 1u32 << 31 } else { 0 })
+        | 0x1ac0_4000
+        | (opc << 10)
+        | ((rm.num() as u32) << 16)
+        | ((rn.num() as u32) << 5)
+        | rd.num() as u32;
+    Ok(Encoded::plain(word))
+}
+
+fn enc_ldtr_unpriv(m: &str, ops: &[String]) -> R<Encoded> {
+    let kind = match m {
+        "ldtr" => LdstKind::Ldr,
+        "ldtrb" => LdstKind::Ldrb,
+        "ldtrh" => LdstKind::Ldrh,
+        "ldtrsb" => LdstKind::Ldrsb,
+        "ldtrsh" => LdstKind::Ldrsh,
+        "ldtrsw" => LdstKind::Ldrsw,
+        "sttr" => LdstKind::Str,
+        "sttrb" => LdstKind::Strb,
+        "sttrh" => LdstKind::Strh,
+        _ => return Err(format!("unknown unprivileged load/store '{}'", m)),
+    };
+    let mut enc = enc_ldst_scalar(m, kind, true, ops)?;
+    if enc.fixup.is_none() {
+        enc.word |= 0x800;
+    }
+    Ok(enc)
+}
+
 fn enc_ldst_exclusive(m: &str, kind: LdstKind, ops: &[String]) -> R<Encoded> {
     let (rs, rt, mem_idx) = if matches!(kind, LdstKind::Stxr | LdstKind::Stlxr) {
         if ops.len() != 3 {
@@ -2584,6 +2687,562 @@ fn enc_fp(m: &str, ops: &[String]) -> R<Encoded> {
 }
 
 // ---------------------------------------------------------------------------
+// LSE atomics, exclusives, PRFM, hint/PAC, system ops
+// ---------------------------------------------------------------------------
+
+fn lse_base(m: &str) -> Option<(&'static str, bool /*is_cas*/)> {
+    const BASES: &[(&str, bool)] = &[
+        ("ldsmax", false),
+        ("ldsmin", false),
+        ("ldumax", false),
+        ("ldumin", false),
+        ("ldadd", false),
+        ("ldclr", false),
+        ("ldset", false),
+        ("ldeor", false),
+        ("stadd", false),
+        ("stclr", false),
+        ("stset", false),
+        ("steor", false),
+        ("swp", false),
+        ("cas", true),
+    ];
+    for (b, cas) in BASES {
+        if m.starts_with(b) {
+            return Some((b, *cas));
+        }
+    }
+    None
+}
+
+fn enc_lse(m: &str, ops: &[String]) -> R<Encoded> {
+    let (base, is_cas) = lse_base(m).ok_or_else(|| format!("unknown atomic mnemonic '{}'", m))?;
+    let suffix = &m[base.len()..];
+    let mut acq = false;
+    let mut rel = false;
+    let mut size_ovr: Option<u32> = None;
+    for ch in suffix.chars() {
+        match ch {
+            'a' => acq = true,
+            'l' => rel = true,
+            'b' => size_ovr = Some(0),
+            'h' => size_ovr = Some(1),
+            _ => return Err(format!("{}: bad suffix '{}'", m, suffix)),
+        }
+    }
+    let mem_idx = ops.len().saturating_sub(1);
+    if ops.is_empty() {
+        return Err(format!("{}: missing operands", m));
+    }
+    let mem = parse_mem(&ops[mem_idx], None)?;
+    if mem.offset.is_some() || mem.reg.is_some() || mem.pre_index || mem.post.is_some() {
+        return Err(format!("{}: memory operand must be [Xn]", m));
+    }
+    let rn = mem.base.num() as u32;
+    if is_cas {
+        if ops.len() != 3 {
+            return Err(format!("{}: expected 3 operands", m));
+        }
+        let rs = expect_reg(&ops[0])?;
+        let rt = expect_reg(&ops[1])?;
+        check_gp(rs, &ops[0])?;
+        check_gp(rt, &ops[1])?;
+        let size = size_ovr.unwrap_or(if rs.is64() { 3 } else { 2 });
+        if rt.is64() != rs.is64() && size_ovr.is_none() {
+            return Err(format!("{}: register width mismatch", m));
+        }
+        let word = (size << 30)
+            | 0x08a0_7c00
+            | ((acq as u32) << 22)
+            | ((rel as u32) << 15)
+            | ((rs.num() as u32) << 16)
+            | (rn << 5)
+            | rt.num() as u32;
+        return Ok(Encoded::plain(word));
+    }
+    let is_store_form = base.starts_with("st");
+    let op: u32 = match base {
+        "ldadd" | "stadd" => 0,
+        "ldclr" | "stclr" => 1,
+        "ldeor" | "steor" => 2,
+        "ldset" | "stset" => 3,
+        "ldsmax" => 4,
+        "ldsmin" => 5,
+        "ldumax" => 6,
+        "ldumin" => 7,
+        "swp" => 8,
+        _ => unreachable!(),
+    };
+    let rs = expect_reg(&ops[0])?;
+    check_gp(rs, &ops[0])?;
+    let size = size_ovr.unwrap_or(if rs.is64() { 3 } else { 2 });
+    let rt_num: u32;
+    if is_store_form {
+        if ops.len() != 2 {
+            return Err(format!("{}: expected 2 operands", m));
+        }
+        rt_num = 31;
+    } else {
+        if ops.len() != 3 {
+            return Err(format!("{}: expected 3 operands", m));
+        }
+        let rt = expect_reg(&ops[1])?;
+        check_gp(rt, &ops[1])?;
+        if size_ovr.is_none() && rt.is64() != rs.is64() {
+            return Err(format!("{}: register width mismatch", m));
+        }
+        rt_num = rt.num() as u32;
+    }
+    let word = (size << 30)
+        | 0x3820_0000
+        | ((acq as u32) << 23)
+        | ((rel as u32) << 22)
+        | ((rs.num() as u32) << 16)
+        | (op << 12)
+        | (rn << 5)
+        | rt_num;
+    Ok(Encoded::plain(word))
+}
+
+fn enc_ldxp(m: &str, ops: &[String]) -> R<Encoded> {
+    match m {
+        "ldxp" | "ldaxp" => {
+            if ops.len() != 3 {
+                return Err(format!("{}: expected 3 operands", m));
+            }
+            let rt = expect_reg(&ops[0])?;
+            let rt2 = expect_reg(&ops[1])?;
+            check_gp(rt, &ops[0])?;
+            check_gp(rt2, &ops[1])?;
+            let mem = parse_mem(&ops[2], None)?;
+            if mem.offset.is_some() || mem.reg.is_some() || mem.pre_index || mem.post.is_some() {
+                return Err(format!("{}: memory operand must be [Xn]", m));
+            }
+            let size = if rt.is64() { 3u32 } else { 2 };
+            let word = (size << 30)
+                | 0x087f_0000
+                | (if m == "ldaxp" { 0x8000 } else { 0 })
+                | ((rt2.num() as u32) << 10)
+                | ((mem.base.num() as u32) << 5)
+                | rt.num() as u32;
+            Ok(Encoded::plain(word))
+        }
+        "stxp" | "stlxp" => {
+            if ops.len() != 4 {
+                return Err(format!("{}: expected 4 operands", m));
+            }
+            let rs = expect_reg(&ops[0])?;
+            let rt = expect_reg(&ops[1])?;
+            let rt2 = expect_reg(&ops[2])?;
+            check_gp(rs, &ops[0])?;
+            check_gp(rt, &ops[1])?;
+            check_gp(rt2, &ops[2])?;
+            let mem = parse_mem(&ops[3], None)?;
+            if mem.offset.is_some() || mem.reg.is_some() || mem.pre_index || mem.post.is_some() {
+                return Err(format!("{}: memory operand must be [Xn]", m));
+            }
+            let size = if rt.is64() { 3u32 } else { 2 };
+            let word = (size << 30)
+                | 0x0820_0000
+                | (if m == "stlxp" { 0x8000 } else { 0 })
+                | ((rs.num() as u32) << 16)
+                | ((rt2.num() as u32) << 10)
+                | ((mem.base.num() as u32) << 5)
+                | rt.num() as u32;
+            Ok(Encoded::plain(word))
+        }
+        _ => Err(format!("unknown exclusive-pair mnemonic '{}'", m)),
+    }
+}
+
+fn enc_ldapr(m: &str, ops: &[String]) -> R<Encoded> {
+    if ops.len() != 2 {
+        return Err(format!("{}: expected 2 operands", m));
+    }
+    let rt = expect_reg(&ops[0])?;
+    check_gp(rt, &ops[0])?;
+    let mem = parse_mem(&ops[1], None)?;
+    if mem.offset.is_some() || mem.reg.is_some() || mem.pre_index || mem.post.is_some() {
+        return Err(format!("{}: memory operand must be [Xn]", m));
+    }
+    let size = match m {
+        "ldaprb" => 0u32,
+        "ldaprh" => 1,
+        _ => {
+            if rt.is64() {
+                3
+            } else {
+                2
+            }
+        }
+    };
+    let word = (size << 30)
+        | 0x38bf_c000
+        | ((mem.base.num() as u32) << 5)
+        | rt.num() as u32;
+    Ok(Encoded::plain(word))
+}
+
+fn enc_ldapur_stlur(m: &str, ops: &[String]) -> R<Encoded> {
+    if ops.len() != 2 {
+        return Err(format!("{}: expected 2 operands", m));
+    }
+    let rt = expect_reg(&ops[0])?;
+    check_gp(rt, &ops[0])?;
+    let mem = parse_mem(&ops[1], None)?;
+    if mem.reg.is_some() || mem.pre_index || mem.post.is_some() || mem.sym_lo12.is_some() {
+        return Err(format!("{}: unsupported memory operand", m));
+    }
+    let off = mem.offset.unwrap_or(0);
+    if !(-256..=255).contains(&off) {
+        return Err(format!("{}: offset {} out of range", m, off));
+    }
+    let is_load = m.starts_with("ld");
+    let size: u32 = if m.ends_with('b') {
+        0
+    } else if m.ends_with('h') {
+        1
+    } else if rt.is64() {
+        3
+    } else {
+        2
+    };
+    let base = if is_load { 0x1940_0000u32 } else { 0x1900_0000u32 };
+    let imm = (off as u32) & 0x1ff;
+    let word = (size << 30)
+        | base
+        | (imm << 12)
+        | ((mem.base.num() as u32) << 5)
+        | rt.num() as u32;
+    Ok(Encoded::plain(word))
+}
+
+fn parse_prfop(s: &str) -> R<u32> {
+    let t = s.trim();
+    if let Some(v) = eval_const(t.trim_start_matches('#')) {
+        if (0..=31).contains(&v) {
+            return Ok(v as u32);
+        }
+        return Err(format!("prfm: prefetch op {} out of range", v));
+    }
+    let name = t.to_ascii_lowercase();
+    Ok(match name.as_str() {
+        "pldl1keep" => 0,
+        "pldl1strm" => 1,
+        "pldl2keep" => 2,
+        "pldl2strm" => 3,
+        "pldl3keep" => 4,
+        "pldl3strm" => 5,
+        "plil1keep" => 8,
+        "plil1strm" => 9,
+        "plil2keep" => 10,
+        "plil2strm" => 11,
+        "plil3keep" => 12,
+        "plil3strm" => 13,
+        "pstl1keep" => 16,
+        "pstl1strm" => 17,
+        "pstl2keep" => 18,
+        "pstl2strm" => 19,
+        "pstl3keep" => 20,
+        "pstl3strm" => 21,
+        _ => return Err(format!("prfm: unknown prefetch operation '{}'", s)),
+    })
+}
+
+fn enc_prfm(ops: &[String]) -> R<Encoded> {
+    if ops.len() != 2 {
+        return Err("prfm: expected 2 operands".to_string());
+    }
+    let prfop = parse_prfop(&ops[0])?;
+    let mem = parse_mem(&ops[1], None)?;
+    let rn = mem.base.num() as u32;
+    if let Some(idx) = mem.reg {
+        let (kw, amount) = mem.shift.clone().unwrap_or_else(|| ("lsl".to_string(), 0));
+        let (option, s) = index_option(&kw, amount, idx, 3)?;
+        let word = 0xf8a0_0800
+            | ((idx.num() as u32) << 16)
+            | (option << 13)
+            | (s << 12)
+            | (rn << 5)
+            | prfop;
+        return Ok(Encoded::plain(word));
+    }
+    if let Some(sym) = mem.sym_lo12 {
+        let word = 0xf980_0000 | (rn << 5) | prfop;
+        return Ok(Encoded {
+            word,
+            fixup: Some(Fixup { kind: FixKind::LdstAbsLo12, target: sym, size_log2: 3 }),
+        });
+    }
+    let off = mem.offset.unwrap_or(0);
+    if off >= 0 && off % 8 == 0 && off / 8 <= 4095 {
+        let word = 0xf980_0000 | (((off / 8) as u32) << 10) | (rn << 5) | prfop;
+        Ok(Encoded::plain(word))
+    } else {
+        Err(format!("prfm: offset {} out of range or unaligned", off))
+    }
+}
+
+fn enc_misc_sys(m: &str, ops: &[String]) -> R<Encoded> {
+    let plain = |w: u32| Ok(Encoded::plain(w));
+    match m {
+        "hint" => {
+            let imm = if ops.is_empty() { 0 } else { parse_imm(&ops[0])? };
+            if imm < 0 || imm > 127 {
+                return Err(format!("hint: immediate {} out of range", imm));
+            }
+            plain(0xd503_201f | ((imm as u32) << 5))
+        }
+        "bti" => {
+            let w = if ops.is_empty() {
+                0xd503_241f
+            } else {
+                match ops[0].trim().to_ascii_lowercase().as_str() {
+                    "c" => 0xd503_245f,
+                    "j" => 0xd503_249f,
+                    "jc" => 0xd503_24df,
+                    other => return Err(format!("bti: bad option '{}'", other)),
+                }
+            };
+            plain(w)
+        }
+        "sb" => plain(0xd503_30ff),
+        "csdb" => plain(0xd503_229f),
+        "esb" => plain(0xd503_221f),
+        "paciasp" => plain(0xd503_233f),
+        "autiasp" => plain(0xd503_23bf),
+        "pacibsp" => plain(0xd503_237f),
+        "autibsp" => plain(0xd503_23ff),
+        "xpaclri" => plain(0xd503_20ff),
+        "pacia1716" => plain(0xd503_211f),
+        "autia1716" => plain(0xd503_219f),
+        "pacib1716" => plain(0xd503_215f),
+        "autib1716" => plain(0xd503_21df),
+        "retaa" => plain(0xd65f_0bff),
+        "retab" => plain(0xd65f_0fff),
+        "eretaa" => plain(0xd69f_0bff),
+        "eretab" => plain(0xd69f_0fff),
+        "xpaci" => {
+            if ops.len() != 1 {
+                return Err("xpaci: expected 1 operand".to_string());
+            }
+            let rd = expect_reg(&ops[0])?;
+            check_gp(rd, &ops[0])?;
+            plain(0xdac1_43e0 | rd.num() as u32)
+        }
+        "pacia" | "autia" | "pacib" | "autib" => {
+            if ops.len() != 2 {
+                return Err(format!("{}: expected 2 operands", m));
+            }
+            let rd = expect_reg(&ops[0])?;
+            let rn = expect_reg(&ops[1])?;
+            check_gp(rd, &ops[0])?;
+            check_gp(rn, &ops[1])?;
+            let base = match m {
+                "pacia" => 0xdac1_0000u32,
+                "pacib" => 0xdac1_0400,
+                "autia" => 0xdac1_1000,
+                _ => 0xdac1_1400,
+            };
+            plain(base | ((rn.num() as u32) << 5) | rd.num() as u32)
+        }
+        "braa" | "brab" | "blraa" | "blrab" => {
+            if ops.len() != 2 {
+                return Err(format!("{}: expected 2 operands", m));
+            }
+            let rn = expect_reg(&ops[0])?;
+            let rm = expect_reg(&ops[1])?;
+            check_gp(rn, &ops[0])?;
+            check_gp(rm, &ops[1])?;
+            let base = match m {
+                "braa" => 0xd71f_0800u32,
+                "brab" => 0xd71f_0c00,
+                "blraa" => 0xd73f_0800,
+                _ => 0xd73f_0c00,
+            };
+            plain(base | ((rn.num() as u32) << 5) | rm.num() as u32)
+        }
+        "sys" => {
+            if ops.len() < 4 || ops.len() > 5 {
+                return Err("sys: expected 4 or 5 operands".to_string());
+            }
+            let op1 = parse_imm(&ops[0])?;
+            let parse_cr = |s: &str| -> R<u32> {
+                let t = s.trim().trim_start_matches('#').to_ascii_lowercase();
+                let d = t.strip_prefix('c').ok_or_else(|| format!("sys: bad CR field '{}'", s))?;
+                let v: i64 = d.parse().map_err(|_| format!("sys: bad CR field '{}'", s))?;
+                if !(0..=15).contains(&v) {
+                    return Err(format!("sys: CR field '{}' out of range", s));
+                }
+                Ok(v as u32)
+            };
+            let crn = parse_cr(&ops[1])?;
+            let crm = parse_cr(&ops[2])?;
+            let op2 = parse_imm(&ops[3])?;
+            if !(0..=7).contains(&op1) || !(0..=7).contains(&op2) {
+                return Err("sys: op1/op2 out of range".to_string());
+            }
+            let rt = if ops.len() == 5 {
+                let r = expect_reg(&ops[4])?;
+                check_gp(r, &ops[4])?;
+                r.num() as u32
+            } else {
+                31
+            };
+            let word = 0xd508_0000
+                | ((op1 as u32) << 16)
+                | (crn << 12)
+                | (crm << 8)
+                | ((op2 as u32) << 5)
+                | rt;
+            plain(word)
+        }
+        "dc" | "ic" | "at" | "tlbi" => {
+            if ops.is_empty() {
+                return Err(format!("{}: missing operation operand", m));
+            }
+            let name = ops[0].trim().to_ascii_lowercase();
+            let ent = crate::aarch64::sysregs::SYS_OPS
+                .iter()
+                .find(|(mn, op, _, _, _, _, _)| *mn == m && *op == name)
+                .ok_or_else(|| format!("{}: unknown operand '{}'", m, ops[0]))?;
+            let (needs_reg, o1, crn, crm, o2) = (ent.2, ent.3, ent.4, ent.5, ent.6);
+            let rt = if ops.len() >= 2 {
+                let r = expect_reg(&ops[1])?;
+                check_gp(r, &ops[1])?;
+                r.num() as u32
+            } else if needs_reg {
+                return Err(format!("{} {}: missing register operand", m, name));
+            } else {
+                31
+            };
+            if ops.len() > 2 {
+                return Err(format!("{}: too many operands", m));
+            }
+            let word = 0xd508_0000
+                | ((o1 as u32) << 16)
+                | ((crn as u32) << 12)
+                | ((crm as u32) << 8)
+                | ((o2 as u32) << 5)
+                | rt;
+            plain(word)
+        }
+        _ => Err(format!("unknown system mnemonic '{}'", m)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// System registers (mrs/msr)
+// ---------------------------------------------------------------------------
+
+fn parse_sysreg(s: &str) -> R<(u8, u8, u8, u8, u8)> {
+    let sl = s.trim().to_ascii_lowercase();
+    if let Some(rest) = sl.strip_prefix('s') {
+        // S<op0>_<op1>_C<CRn>_C<CRm>_<op2>
+        let parts: Vec<&str> = rest.split('_').collect();
+        if parts.len() == 5 {
+            let p0 = parts[0].parse::<u8>();
+            let p1 = parts[1].parse::<u8>();
+            let crn = parts[2].strip_prefix('c').and_then(|x| x.parse::<u8>().ok());
+            let crm = parts[3].strip_prefix('c').and_then(|x| x.parse::<u8>().ok());
+            let p2 = parts[4].parse::<u8>();
+            if let (Ok(o0), Ok(o1), Some(n), Some(m), Ok(o2)) = (p0, p1, crn, crm, p2) {
+                if n < 16 && m < 16 && o1 < 8 && o2 < 8 && o0 <= 3 {
+                    return Ok((o0, o1, n, m, o2));
+                }
+            }
+        }
+    }
+    for (name, o0, o1, cn, cm, o2) in crate::aarch64::sysregs::SYSREGS {
+        if *name == sl {
+            return Ok((*o0, *o1, *cn, *cm, *o2));
+        }
+    }
+    // Common aliases.
+    match sl.as_str() {
+        "daif" => Ok((3, 3, 4, 2, 1)),
+        "nzcv" => Ok((3, 3, 4, 2, 0)),
+        "currentel" => Ok((3, 0, 4, 2, 2)),
+        "spsel" => Ok((3, 0, 4, 1, 0)),
+        "fpsr" => Ok((3, 3, 4, 4, 0)),
+        "fpcr" => Ok((3, 3, 4, 4, 1)),
+        _ => Err(format!("unknown system register '{}'", s.trim())),
+    }
+}
+
+fn pstate_field(name: &str) -> Option<(u8, u8)> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "spsel" => (0, 5),
+        "pan" => (0, 4),
+        "uao" => (0, 3),
+        "allint" => (1, 0),
+        "pm" => (1, 1),
+        "dit" => (3, 2),
+        "tco" => (3, 4),
+        "daifset" => (3, 6),
+        "daifclr" => (3, 7),
+        "ssbs" => (3, 1),
+        _ => return None,
+    })
+}
+
+fn enc_sysreg(m: &str, ops: &[String]) -> R<Encoded> {
+    if m == "mrs" {
+        if ops.len() != 2 {
+            return Err("mrs: expected 2 operands".to_string());
+        }
+        let rt = expect_reg(&ops[0])?;
+        match rt {
+            Reg::X(_) => {}
+            _ => return Err("mrs: destination must be an X register".to_string()),
+        }
+        let (o0, o1, cn, cm, o2) = parse_sysreg(&ops[1])?;
+        let word = 0xd530_0000u32
+            | (((o0 & 1) as u32) << 19)
+            | ((o1 as u32) << 16)
+            | ((cn as u32) << 12)
+            | ((cm as u32) << 8)
+            | ((o2 as u32) << 5)
+            | rt.num() as u32;
+        Ok(Encoded::plain(word))
+    } else {
+        if ops.len() != 2 {
+            return Err("msr: expected 2 operands".to_string());
+        }
+        let name = ops[0].trim();
+        if let Some((o1, o2)) = pstate_field(name) {
+            let rhs = ops[1].trim();
+            if !rhs.starts_with('#') && eval_const(rhs).is_none() {
+                return Err(format!("msr {}: expected immediate", name));
+            }
+            let imm = parse_imm(rhs)?;
+            if imm < 0 || imm > 15 {
+                return Err(format!("msr {}: immediate out of range", name));
+            }
+            let word = 0xd500_401fu32
+                | ((o1 as u32) << 16)
+                | ((imm as u32) << 8)
+                | ((o2 as u32) << 5);
+            return Ok(Encoded::plain(word));
+        }
+        let (o0, o1, cn, cm, o2) = parse_sysreg(name)?;
+        let rt = expect_reg(&ops[1])?;
+        match rt {
+            Reg::X(_) => {}
+            _ => return Err("msr: source must be an X register".to_string()),
+        }
+        let word = 0xd510_0000u32
+            | (((o0 & 1) as u32) << 19)
+            | ((o1 as u32) << 16)
+            | ((cn as u32) << 12)
+            | ((cm as u32) << 8)
+            | ((o2 as u32) << 5)
+            | rt.num() as u32;
+        Ok(Encoded::plain(word))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Top-level encoder
 // ---------------------------------------------------------------------------
 
@@ -2637,6 +3296,37 @@ pub fn encode(mnemonic: &str, operands: &str) -> R<Encoded> {
         || m == "svc" || m == "hvc" || m == "smc" || m == "brk" || m == "hlt"
     {
         return enc_system0(&m, &ops);
+    }
+    if m == "mrs" || m == "msr" {
+        return enc_sysreg(&m, &ops);
+    }
+    if m == "prfm" {
+        return enc_prfm(&ops);
+    }
+    if matches!(m.as_str(), "ldxp" | "ldaxp" | "stxp" | "stlxp") {
+        return enc_ldxp(&m, &ops);
+    }
+    if matches!(m.as_str(), "ldapr" | "ldaprb" | "ldaprh") {
+        return enc_ldapr(&m, &ops);
+    }
+    if matches!(
+        m.as_str(),
+        "stlur" | "stlurb" | "stlurh" | "ldapur" | "ldapurb" | "ldapurh"
+    ) {
+        return enc_ldapur_stlur(&m, &ops);
+    }
+    if lse_base(&m).is_some() {
+        return enc_lse(&m, &ops);
+    }
+    if matches!(
+        m.as_str(),
+        "hint" | "bti" | "sb" | "csdb" | "esb" | "paciasp" | "autiasp" | "pacibsp"
+            | "autibsp" | "xpaclri" | "pacia1716" | "autia1716" | "pacib1716" | "autib1716"
+            | "retaa" | "retab" | "eretaa" | "eretab" | "xpaci" | "pacia" | "autia"
+            | "pacib" | "autib" | "braa" | "brab" | "blraa" | "blrab" | "sys" | "dc" | "ic"
+            | "at" | "tlbi"
+    ) {
+        return enc_misc_sys(&m, &ops);
     }
     if m == "mov" {
         return enc_mov(&m, &ops);
@@ -2723,6 +3413,20 @@ pub fn encode(mnemonic: &str, operands: &str) -> R<Encoded> {
             | "fcvtns" | "fcvtnu" | "fcvtps" | "fcvtpu"
     ) {
         return enc_fp(&m, &ops);
+    }
+    if matches!(
+        m.as_str(),
+        "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw"
+            | "crc32cx"
+    ) {
+        return enc_crc32(&m, &ops);
+    }
+    if matches!(
+        m.as_str(),
+        "ldtr" | "ldtrb" | "ldtrh" | "ldtrsb" | "ldtrsh" | "ldtrsw" | "sttr" | "sttrb"
+            | "sttrh"
+    ) {
+        return enc_ldtr_unpriv(&m, &ops);
     }
     if let Some((kind, unscaled)) = parse_ldst_mnemonic(&m) {
         match kind {
