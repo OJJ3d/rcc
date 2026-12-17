@@ -791,3 +791,35 @@ fn cleanup_runs_at_statement_expression_scope_exit() {
     let ret = f.blocks.iter().find(|b| matches!(b.term, Terminator::Ret(_))).unwrap();
     assert!(calls_in_block(&calls, ret.id).iter().any(|n| n == "d_se"));
 }
+
+#[test]
+fn duplicate_local_labels_in_statement_expressions_stay_distinct() {
+    let m = lower_src_pruned(
+        "struct irqtrace { unsigned long hardirq_disable_ip, softirq_enable_ip; };\n\
+         static struct irqtrace t;\n\
+         void f(void) {\n\
+           t.hardirq_disable_ip = ({ __label__ __here; __here: (unsigned long)&&__here; });\n\
+           t.softirq_enable_ip = ({ __label__ __here; __here: (unsigned long)&&__here; });\n\
+         }\n",
+    );
+    let f = cleanup_function(&m, "f");
+    let stores = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter(|i| matches!(i.kind, InstrKind::Store { .. }))
+        .count();
+    assert!(stores >= 2, "both assignments must survive lowering: {:#?}", f.blocks);
+    for b in &f.blocks {
+        if let Terminator::Br(t) = &b.term {
+            assert_ne!(*t, b.id, "block {:?} branches to itself", b.id);
+        }
+    }
+    let labels: Vec<_> = f
+        .blocks
+        .iter()
+        .filter_map(|b| b.label.clone())
+        .filter(|l| l.contains("__here"))
+        .collect();
+    assert_eq!(labels.len(), 2, "expected two distinct local-label blocks, got {labels:?}");
+}

@@ -32,6 +32,8 @@ struct Scope {
     vars: HashMap<String, Type>,
     enums: HashMap<String, i128>,
     tags: HashMap<(TagKind, String), u32>,
+    /// GNU `__label__` block-scoped local labels: source name -> unique AST name.
+    labels: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,6 +92,7 @@ pub struct Parser<'a> {
     scopes: Vec<Scope>,
     va_list: Option<u32>,
     cur_func: Option<String>,
+    local_label_counter: usize,
     /// Active speculative-parse checkpoints. Each entry starts as None; the
     /// full parser state is cloned lazily only if a mutation occurs while the
     /// checkpoint is live, so casts over large struct tables stay O(1).
@@ -103,6 +106,7 @@ pub fn parse(tokens: Vec<Token>, map: &SourceMap, model: &DataModel, opts: Parse
         scopes: vec![Scope::default()],
         va_list: None,
         cur_func: None,
+        local_label_counter: 0,
         checkpoints: Vec::new(),
     };
     // Pre-intern common _Complex types so mixed-operand operations can
@@ -268,6 +272,22 @@ impl<'a> Parser<'a> {
     fn lookup_var(&self, name: &str) -> Option<Type> {
         for s in self.scopes.iter().rev() { if let Some(t) = s.vars.get(name) { return Some(t.clone()); } }
         None
+    }
+    fn declare_local_label(&mut self, name: &str) {
+        let already = self.scopes.last().map(|s| s.labels.contains_key(name)).unwrap_or(false);
+        if already { return; }
+        self.before_mutation();
+        let mangled = format!("__rcc_local_label_{}_{}", self.local_label_counter, name);
+        self.local_label_counter += 1;
+        if let Some(s) = self.scopes.last_mut() {
+            s.labels.insert(name.to_string(), mangled);
+        }
+    }
+    fn resolve_label(&self, name: &str) -> String {
+        for s in self.scopes.iter().rev() {
+            if let Some(m) = s.labels.get(name) { return m.clone(); }
+        }
+        name.to_string()
     }
     fn lookup_enum(&self, name: &str) -> Option<i128> {
         for s in self.scopes.iter().rev() {
@@ -2070,9 +2090,12 @@ impl<'a> Parser<'a> {
         if self.eat_punct(";") { return Ok(Stmt { kind: StmtKind::Expr(None), span }); }
         if self.is_ident("__label__") {
             self.bump();
-            let _ = self.expect_any_ident()?;
-            // GNU may list several labels; consume extras separated by commas is handled loosely:
-            while self.eat_punct(",") { let _ = self.expect_any_ident()?; }
+            let first = self.expect_any_ident()?;
+            self.declare_local_label(&first);
+            while self.eat_punct(",") {
+                let extra = self.expect_any_ident()?;
+                self.declare_local_label(&extra);
+            }
             self.expect_punct(";")?;
             return Ok(Stmt { kind: StmtKind::Expr(None), span });
         }
@@ -2081,8 +2104,9 @@ impl<'a> Parser<'a> {
             if !is_keyword_like(&name) && self.is_punct_at(self.pos + 1, ":") {
                 self.bump();
                 self.bump();
+                let resolved = self.resolve_label(&name);
                 let stmt = self.parse_stmt()?;
-                return Ok(Stmt { kind: StmtKind::Label { name, stmt: Box::new(stmt) }, span });
+                return Ok(Stmt { kind: StmtKind::Label { name: resolved, stmt: Box::new(stmt) }, span });
             }
         }
         if self.is_ident("_Static_assert") {
@@ -2203,8 +2227,9 @@ impl<'a> Parser<'a> {
                     return Ok(Stmt { kind: StmtKind::GotoExpr(Box::new(e)), span });
                 }
                 let name = self.expect_any_ident()?;
+                let resolved = self.resolve_label(&name);
                 self.expect_punct(";")?;
-                return Ok(Stmt { kind: StmtKind::Goto(name), span });
+                return Ok(Stmt { kind: StmtKind::Goto(resolved), span });
             }
             _ => {}
         }
@@ -2513,7 +2538,8 @@ impl<'a> Parser<'a> {
         if self.eat_punct("--") { let e = self.parse_unary()?; return Ok(Expr::new(ExprKind::Unary { op: UnOp::PreDec, expr: Box::new(e) }, span)); }
         if self.is_punct("&&") {
             self.bump();
-            let name = self.expect_any_ident()?;
+            let raw = self.expect_any_ident()?;
+            let name = self.resolve_label(&raw);
             return Ok(Expr::new(ExprKind::LabelAddr(name), span));
         }
         if self.eat_punct("&") { let e = self.parse_unary()?; return Ok(Expr::new(ExprKind::Unary { op: UnOp::Addr, expr: Box::new(e) }, span)); }
@@ -2629,7 +2655,8 @@ impl<'a> Parser<'a> {
                     // asm goto labels, in operand order (for %l[N] substitution).
                     while !self.is_punct(")") {
                         if let Some(id) = self.cur_ident() {
-                            labels.push(id);
+                            let resolved = self.resolve_label(&id);
+                            labels.push(resolved);
                             self.bump();
                         }
                         else if matches!(self.toks.get(self.pos).map(|t| &t.kind), Some(TokKind::StringLit { .. })) { let _ = self.parse_string_bytes()?; }

@@ -362,6 +362,7 @@ fn parser_checkpoint_rolls_back_lazy_mutations() {
         scopes: vec![Scope::default()],
         va_list: None,
         cur_func: None,
+        local_label_counter: 0,
         checkpoints: Vec::new(),
     };
     let save = p.snapshot();
@@ -608,6 +609,58 @@ fn auto_type_infers_initializer_type_with_decay() {
     ] {
         assert!(parse_src(bad).is_err(), "expected error for: {}", bad);
     }
+}
+
+#[test]
+fn local_label_declarations_scope_duplicate_names() {
+    let tu = parse_src(
+        "unsigned long f(void) {\n\
+           unsigned long a = ({ __label__ __here; __here: (unsigned long)&&__here; });\n\
+           unsigned long b = ({ __label__ __here; __here: (unsigned long)&&__here; });\n\
+           return a + b;\n\
+         }\n",
+    )
+    .unwrap();
+    let fd = func(&tu, "f");
+    fn find_label_addr(e: &crate::ast::Expr) -> Option<String> {
+        use crate::ast::ExprKind;
+        match &e.kind {
+            ExprKind::LabelAddr(n) => Some(n.clone()),
+            ExprKind::Cast { expr, .. } | ExprKind::Unary { expr, .. } => find_label_addr(expr),
+            _ => None,
+        }
+    }
+    fn find_label_addr_stmt(s: &Stmt) -> Option<String> {
+        match &s.kind {
+            StmtKind::Expr(Some(e)) => find_label_addr(e),
+            _ => None,
+        }
+    }
+    fn stmt_expr_label_addr(s: &Stmt) -> Option<(String, String)> {
+        match &s.kind {
+            StmtKind::Decl(d) => match d.init.as_ref()? {
+                Initializer::Expr(e) => match &e.kind {
+                    crate::ast::ExprKind::StmtExpr { body } => {
+                        for st in body {
+                            if let StmtKind::Label { name, stmt } = &st.kind {
+                                return find_label_addr_stmt(stmt).map(|addr| (name.clone(), addr));
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let body = fd.body.as_ref().unwrap();
+    let pairs: Vec<(String, String)> = body.iter().filter_map(stmt_expr_label_addr).collect();
+    assert_eq!(pairs.len(), 2, "expected two statement-expression labels: {:?}", body);
+    assert_eq!(pairs[0].0, pairs[0].1);
+    assert_eq!(pairs[1].0, pairs[1].1);
+    assert_ne!(pairs[0].0, pairs[1].0, "local labels must not collide across statement expressions");
 }
 
 #[test]
