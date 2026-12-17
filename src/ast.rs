@@ -950,6 +950,9 @@ pub fn builtin_return_type(name: &str, model: &DataModel) -> Type {
         "expect" | "__builtin_expect" => Type::int(model.long_size as u32 * 8, true),
         "constant_p" | "__builtin_constant_p" => Type::int(32, true),
         "choose_expr" | "__builtin_choose_expr" => Type::int(32, true),
+        "bswap16" | "__builtin_bswap16" => Type::int(16, false),
+        "bswap32" | "__builtin_bswap32" => Type::int(32, false),
+        "bswap64" | "__builtin_bswap64" => Type::int(64, false),
         _ => Type::int(32, true),
     }
 }
@@ -1226,10 +1229,85 @@ pub fn const_eval_int(
             if (name == "expect" || name == "__builtin_expect") && args.len() >= 1 {
                 return const_eval_int(&args[0], env, enum_const, structs, model);
             }
-            None
+            const_bit_builtin(name, args, env, enum_const, structs, model)
         }
         _ => None,
     }
+}
+
+fn const_bit_builtin(
+    name: &str,
+    args: &[Expr],
+    env: &dyn Fn(&str) -> Option<Type>,
+    enum_const: &dyn Fn(&str) -> Option<i128>,
+    structs: &StructTable,
+    model: &DataModel,
+) -> Option<i128> {
+    if args.len() != 1 {
+        return None;
+    }
+    let name = name.strip_prefix("__builtin_").unwrap_or(name);
+    if matches!(name, "bswap16" | "bswap32" | "bswap64") {
+        let v = const_eval_int(&args[0], env, enum_const, structs, model)?;
+        let bits: u32 = match name {
+            "bswap16" => 16,
+            "bswap32" => 32,
+            _ => 64,
+        };
+        let mask: u64 = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let u = (v as u128 as u64) & mask;
+        let swapped = match bits {
+            16 => (u as u16).swap_bytes() as u64,
+            32 => (u as u32).swap_bytes() as u64,
+            _ => u.swap_bytes(),
+        };
+        return Some(swapped as i128);
+    }
+    let base = name.trim_end_matches('l');
+    if !matches!(base, "ffs" | "clz" | "ctz" | "popcount" | "parity" | "clrsb") {
+        return None;
+    }
+    // Only the l/ll suffixed forms of these builtins exist; reject unknown
+    // trailing letters instead of folding them as a 32-bit variant.
+    let suffix = &name[base.len()..];
+    if !matches!(suffix, "" | "l" | "ll") {
+        return None;
+    }
+    let width: u32 = if suffix == "ll" {
+        64
+    } else if suffix == "l" {
+        (model.long_size as u32) * 8
+    } else {
+        32
+    };
+    let v = const_eval_int(&args[0], env, enum_const, structs, model)?;
+    let mask: u64 = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    let u = (v as u128 as u64) & mask;
+    let res = match base {
+        "ffs" => {
+            if u == 0 { 0 } else { (u.trailing_zeros() + 1) as i128 }
+        }
+        "clz" => {
+            if u == 0 {
+                width as i128
+            } else {
+                (u.leading_zeros() - (64 - width)) as i128
+            }
+        }
+        "ctz" => {
+            if u == 0 { width as i128 } else { u.trailing_zeros() as i128 }
+        }
+        "popcount" => u.count_ones() as i128,
+        "parity" => (u.count_ones() & 1) as i128,
+        "clrsb" => {
+            let sign = (u >> (width - 1)) & 1;
+            let y = if sign == 1 { (!u) & mask } else { u };
+            let lz = if y == 0 { width } else { u.leading_zeros() - (64 - width) };
+            (lz as i128) - 1
+        }
+        _ => return None,
+    };
+    Some(res)
 }
 
 pub fn truncate_int(v: u128, bits: u32, signed: bool) -> i128 {

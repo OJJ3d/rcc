@@ -403,6 +403,96 @@ fn many_casts_with_large_struct_table_parse_linearly() {
 }
 
 #[test]
+fn const_eval_folds_bit_builtins() {
+    let tu = parse_src(
+        "struct Bits { unsigned int x : (__builtin_ffsll(1)); };\n\
+         int ffs0 = __builtin_ffs(0);\n\
+         int ffs8 = __builtin_ffs(8);\n\
+         int ffsll0 = __builtin_ffsll(0);\n\
+         int ffsll8 = __builtin_ffsll(8);\n\
+         int clz0 = __builtin_clz(0);\n\
+         int clz1 = __builtin_clz(1);\n\
+         int clzll0 = __builtin_clzll(0);\n\
+         int clzll1 = __builtin_clzll(1);\n\
+         int ctz0 = __builtin_ctz(0);\n\
+         int ctz8 = __builtin_ctz(8);\n\
+         int ctzll0 = __builtin_ctzll(0);\n\
+         int pop7 = __builtin_popcount(7);\n\
+         int popll = __builtin_popcountll(0x8000000000000000ULL);\n\
+         int par7 = __builtin_parity(7);\n\
+         int par3 = __builtin_parity(3);\n\
+         int parll = __builtin_parityll(0x8000000000000000ULL);\n\
+         int clrsb0 = __builtin_clrsb(0);\n\
+         int clrsbm1 = __builtin_clrsb(-1);\n\
+         int clrsb1 = __builtin_clrsb(1);\n\
+         int clrsb7 = __builtin_clrsb(7);\n\
+         int clrsbll0 = __builtin_clrsbll(0);\n\
+         int clrsbll1 = __builtin_clrsbll(1);\n\
+         int bs16 = __builtin_bswap16(0x1234);\n\
+         int bs32 = __builtin_bswap32(0x12345678) == 0x78563412;\n\
+         int bs64 = __builtin_bswap64(0x00000000000000ffULL) == 0xff00000000000000ULL;\n",
+    )
+    .unwrap();
+    let model = DataModel::x86_64();
+    for (name, expected) in [
+        ("ffs0", 0),
+        ("ffs8", 4),
+        ("ffsll0", 0),
+        ("ffsll8", 4),
+        ("clz0", 32),
+        ("clz1", 31),
+        ("clzll0", 64),
+        ("clzll1", 63),
+        ("ctz0", 32),
+        ("ctz8", 3),
+        ("ctzll0", 64),
+        ("pop7", 3),
+        ("popll", 1),
+        ("par7", 1),
+        ("par3", 0),
+        ("parll", 1),
+        ("clrsb0", 31),
+        ("clrsbm1", 31),
+        ("clrsb1", 30),
+        ("clrsb7", 28),
+        ("clrsbll0", 63),
+        ("clrsbll1", 62),
+        ("bs16", 0x3412),
+        ("bs32", 1),
+        ("bs64", 1),
+    ] {
+        let decl = var(&tu, name);
+        let expr = match decl.init.as_ref().unwrap() {
+            Initializer::Expr(e) => e,
+            other => panic!("expected scalar initializer for {}, got {:?}", name, other),
+        };
+        let val = const_eval_int(expr, &|_| None, &|_| None, &tu.structs, &model)
+            .unwrap_or_else(|| panic!("{} did not fold", name));
+        assert_eq!(val, expected, "unexpected value for {}", name);
+    }
+    let bits = tu.structs.structs.iter().find(|s| s.name.as_deref() == Some("Bits")).unwrap();
+    assert_eq!(bits.fields[0].bitfield.as_ref().unwrap().width, 1);
+
+    // long-width variants honor the target's long size (i686 long is 32-bit).
+    let tu686 = parse_src_arch(
+        "int a = __builtin_ffsl(0x100000000L);\nint b = __builtin_clzl(0);\nint c = __builtin_ctzl(8);\n",
+        Arch::I686,
+        DataModel::i686(),
+    )
+    .unwrap();
+    for (name, expected) in [("a", 0), ("b", 32), ("c", 3)] {
+        let decl = var(&tu686, name);
+        let expr = match decl.init.as_ref().unwrap() {
+            Initializer::Expr(e) => e,
+            other => panic!("expected scalar initializer for {}, got {:?}", name, other),
+        };
+        let val = const_eval_int(expr, &|_| None, &|_| None, &tu686.structs, &DataModel::i686())
+            .unwrap_or_else(|| panic!("{} did not fold", name));
+        assert_eq!(val, expected, "unexpected i686 value for {}", name);
+    }
+}
+
+#[test]
 fn syntax_errors_are_reported() {
     assert!(parse_src("int f( { return 0; }").is_err());
     assert!(parse_src("struct Broken { int x;").is_err());
