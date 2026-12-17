@@ -1,6 +1,6 @@
 use super::*;
 use crate::asm::{AsmItem, AsmProgram, Insn, Operand, Reg};
-use crate::ast::DataModel;
+use crate::ast::{DataModel, Type};
 use crate::ir::{Block, BlockId, Instr, InstrKind, IrFunction, IrModule, Terminator, ValueId};
 use crate::lower::{lower, LowerOpts};
 use crate::parser::{parse, ParseOpts};
@@ -101,6 +101,38 @@ fn narrow_unsigned_folding_wraps_to_destination_width() {
     );
     assert!(has_const(&m, 4), "expected wrapped byte 4: {:?}", all_instrs(&m));
     assert!(!has_const(&m, 260), "untruncated value should not remain");
+}
+
+#[test]
+fn int_to_ptr_constant_fold_preserves_source_signedness() {
+    let model = DataModel::x86_64();
+    let ptr = Type::ptr(Type::void());
+    let fold = |v: i128, src: &Type| -> i128 {
+        match fold_cast(crate::ir::CastKind::IntToPtr, &ConstVal::Int(v), src, &ptr, &model) {
+            Some(InstrKind::ConstInt(n)) => n,
+            other => panic!("expected folded ConstInt, got {other:?}"),
+        }
+    };
+    let i32s = Type::int(32, true);
+    let i32u = Type::int(32, false);
+    assert_eq!(fold(-1, &i32s), -1, "(void *)-1 must sign-extend to all ones");
+    assert_eq!(fold(0x7fff_ffff, &i32s), 0x7fff_ffff);
+    assert_eq!(fold(0x8000_0000, &i32u), 0x8000_0000, "unsigned narrow int must zero-extend");
+    assert_eq!(fold(-1, &Type::int(8, true)), -1);
+    assert_eq!(fold(0xff, &Type::int(8, false)), 0xff);
+
+    let m = optimize_src("void *f(void) { return (void *)-1; }", OptLevel::O2);
+    assert!(has_const(&m, -1), "expected sign-extended -1 constant: {:?}", all_instrs(&m));
+    assert!(!has_const(&m, 0xffff_ffff), "must not zero-extend int -1 to 0xffffffff");
+    assert!(
+        !all_instrs(&m)
+            .iter()
+            .any(|i| matches!(i.kind, InstrKind::Cast(crate::ir::CastKind::IntToPtr, _))),
+        "IntToPtr cast should fold away"
+    );
+    let m = optimize_src("void *f(void) { return (void *)0x80000000u; }", OptLevel::O2);
+    assert!(has_const(&m, 0x8000_0000), "expected zero-extended unsigned constant: {:?}", all_instrs(&m));
+    assert!(!has_const(&m, -0x8000_0000), "unsigned narrow int must not sign-extend");
 }
 
 #[test]

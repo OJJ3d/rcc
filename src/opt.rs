@@ -1291,9 +1291,16 @@ fn fold_cast(
             let sb = int_bits_of(src_ty, model);
             Some(InstrKind::ConstInt(trunc_val(*v, sb, true)))
         }
-        (ExtU, ConstVal::Int(v)) | (PtrToInt, ConstVal::Int(v)) | (IntToPtr, ConstVal::Int(v)) => {
+        (ExtU, ConstVal::Int(v)) | (PtrToInt, ConstVal::Int(v)) => {
             let sb = int_bits_of(src_ty, model);
             Some(InstrKind::ConstInt(trunc_val(*v, sb, false)))
+        }
+        (IntToPtr, ConstVal::Int(v)) => {
+            // Sign-extend signed narrow ints (e.g. (void *)-1 -> all ones),
+            // zero-extend unsigned ones. This matches pointer-width integer
+            // conversion semantics and avoids (void *)-1 becoming 0xffffffff.
+            let sb = int_bits_of(src_ty, model);
+            Some(InstrKind::ConstInt(trunc_val(*v, sb, is_signed_ty(src_ty))))
         }
         (IntToFP, ConstVal::Int(v)) => {
             // Normalize the bit pattern to the source type first: a u32
