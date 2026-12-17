@@ -65,11 +65,17 @@ struct Declared {
 
 struct RawDecl { decl: Decl, is_func: bool, param_names: Vec<String> }
 
-struct Snapshot {
-    pos: usize,
+#[derive(Clone)]
+struct SavedState {
     structs: StructTable,
     scopes: Vec<Scope>,
     va_list: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct Snapshot {
+    pos: usize,
+    index: usize,
 }
 
 pub struct Parser<'a> {
@@ -83,6 +89,10 @@ pub struct Parser<'a> {
     scopes: Vec<Scope>,
     va_list: Option<u32>,
     cur_func: Option<String>,
+    /// Active speculative-parse checkpoints. Each entry starts as None; the
+    /// full parser state is cloned lazily only if a mutation occurs while the
+    /// checkpoint is live, so casts over large struct tables stay O(1).
+    checkpoints: Vec<Option<SavedState>>,
 }
 
 pub fn parse(tokens: Vec<Token>, map: &SourceMap, model: &DataModel, opts: ParseOpts) -> Result<TranslationUnit, String> {
@@ -92,6 +102,7 @@ pub fn parse(tokens: Vec<Token>, map: &SourceMap, model: &DataModel, opts: Parse
         scopes: vec![Scope::default()],
         va_list: None,
         cur_func: None,
+        checkpoints: Vec::new(),
     };
     // Pre-intern common _Complex types so mixed-operand operations can
     // name their result type during lowering (structs are immutable there).
@@ -202,16 +213,57 @@ impl<'a> Parser<'a> {
     }
     fn cur_is_asm(&self) -> bool { self.is_asm_at(self.pos) }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot { pos: self.pos, structs: self.structs.clone(), scopes: self.scopes.clone(), va_list: self.va_list }
+    fn snapshot(&mut self) -> Snapshot {
+        let index = self.checkpoints.len();
+        self.checkpoints.push(None);
+        Snapshot { pos: self.pos, index }
+    }
+    fn commit(&mut self, s: Snapshot) {
+        self.checkpoints.truncate(s.index);
     }
     fn restore(&mut self, s: Snapshot) {
-        self.pos = s.pos; self.structs = s.structs; self.scopes = s.scopes; self.va_list = s.va_list;
+        let mut saved: Option<SavedState> = None;
+        for cp in self.checkpoints.drain(s.index..) {
+            if saved.is_none() {
+                saved = cp;
+            }
+        }
+        if let Some(saved) = saved {
+            self.structs = saved.structs;
+            self.scopes = saved.scopes;
+            self.va_list = saved.va_list;
+        }
+        self.pos = s.pos;
+    }
+    /// Call before mutating structs/scopes/va_list. If a speculative parse is
+    /// active, save the pre-mutation state once so restore can roll it back.
+    fn before_mutation(&mut self) {
+        if self.checkpoints.is_empty() || self.checkpoints.iter().all(|c| c.is_some()) {
+            return;
+        }
+        let saved = SavedState {
+            structs: self.structs.clone(),
+            scopes: self.scopes.clone(),
+            va_list: self.va_list,
+        };
+        for cp in self.checkpoints.iter_mut() {
+            if cp.is_none() {
+                *cp = Some(saved.clone());
+            }
+        }
     }
 
     // ---------- scopes ----------
-    fn push_scope(&mut self) { self.scopes.push(Scope::default()); }
-    fn pop_scope(&mut self) { if self.scopes.len() > 1 { self.scopes.pop(); } }
+    fn push_scope(&mut self) {
+        self.before_mutation();
+        self.scopes.push(Scope::default());
+    }
+    fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.before_mutation();
+            self.scopes.pop();
+        }
+    }
     fn lookup_var(&self, name: &str) -> Option<Type> {
         for s in self.scopes.iter().rev() { if let Some(t) = s.vars.get(name) { return Some(t.clone()); } }
         None
@@ -454,6 +506,7 @@ impl<'a> Parser<'a> {
 
     // ---------- tags ----------
     fn create_struct_placeholder(&mut self, name: Option<String>, is_union: bool) -> u32 {
+        self.before_mutation();
         let id = self.structs.structs.len() as u32;
         self.structs.structs.push(StructInfo {
             name, fields: Vec::new(), size: 0, align: 1, packed: false, incomplete: true, is_union, is_complex: false,
@@ -461,6 +514,7 @@ impl<'a> Parser<'a> {
         id
     }
     fn create_enum_placeholder(&mut self, name: Option<String>) -> u32 {
+        self.before_mutation();
         let id = self.structs.enums.len() as u32;
         self.structs.enums.push(crate::ast::EnumInfo {
             name, constants: Vec::new(), underlying: Type::int(32, true),
@@ -495,6 +549,7 @@ impl<'a> Parser<'a> {
             &self.structs,
             self.opts.arch == crate::target::Arch::Aarch64,
         );
+        self.before_mutation();
         if let Some(info) = self.structs.structs.get_mut(id as usize) {
             if info.name.is_none() { info.name = name; }
             info.fields = fields; info.size = size; info.align = align;
@@ -513,6 +568,7 @@ impl<'a> Parser<'a> {
                 return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             }
             if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list") {
+                self.before_mutation();
                 self.va_list = Some(id);
                 return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
             }
@@ -524,6 +580,7 @@ impl<'a> Parser<'a> {
                 (Some("__vr_offs".to_string()), Type::int(32, true), None),
             ];
             let id = self.create_struct_placeholder(Some("__va_list".to_string()), false);
+            self.before_mutation();
             self.va_list = Some(id);
             if let Some(scope) = self.scopes.first_mut() {
                 scope.tags.insert((TagKind::Struct, "__va_list".to_string()), id);
@@ -535,6 +592,7 @@ impl<'a> Parser<'a> {
             return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
         }
         if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list_tag") {
+            self.before_mutation();
             self.va_list = Some(id);
             return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
         }
@@ -545,6 +603,7 @@ impl<'a> Parser<'a> {
             (Some("reg_save_area".to_string()), Type::ptr(Type::void()), None),
         ];
         let id = self.create_struct_placeholder(Some("__va_list_tag".to_string()), false);
+        self.before_mutation();
         self.va_list = Some(id);
         if let Some(scope) = self.scopes.first_mut() { scope.tags.insert((TagKind::Struct, "__va_list_tag".to_string()), id); }
         self.complete_struct(id, Some("__va_list_tag".to_string()), members, false, false, false);
@@ -563,7 +622,7 @@ impl<'a> Parser<'a> {
         self.expect_punct("(")?;
         let save = self.snapshot();
         match self.parse_type_name_inner() {
-            Ok(ty) if self.is_punct(")") => { self.bump(); return Ok(ty); }
+            Ok(ty) if self.is_punct(")") => { self.commit(save); self.bump(); return Ok(ty); }
             _ => self.restore(save),
         }
         let e = self.parse_expr()?;
@@ -662,6 +721,7 @@ impl<'a> Parser<'a> {
                             self.bump();
                             align_as = Some(align_of(&ty, self.model, &self.structs));
                             done = true;
+                            self.commit(save);
                         }
                     }
                     if !done {
@@ -820,8 +880,15 @@ impl<'a> Parser<'a> {
             let align_bump = ds.base.as_ref().and_then(|b| b.align_override).or(ds.align_override);
             if let (Some(a), Some(TypeKind::Struct(id) | TypeKind::Union(id))) = (align_bump, ds.base.as_ref().map(|t| &t.kind)) {
                 let id = *id as usize;
-                if let Some(info) = self.structs.structs.get_mut(id) {
-                    if a > info.align {
+                let needs_bump = self
+                    .structs
+                    .structs
+                    .get(id)
+                    .map(|info| a > info.align)
+                    .unwrap_or(false);
+                if needs_bump {
+                    self.before_mutation();
+                    if let Some(info) = self.structs.structs.get_mut(id) {
                         info.align = a;
                         info.size = crate::ast::align_up(info.size, a);
                     }
@@ -833,6 +900,7 @@ impl<'a> Parser<'a> {
         if ds.attrs.iter().any(|a| a.name == "packed") {
             if let Some(TypeKind::Enum(id)) = ds.base.as_ref().map(|t| &t.kind) {
                 let id = *id as usize;
+                self.before_mutation();
                 if let Some(info) = self.structs.enums.get_mut(id) {
                     let constants = info.constants.clone();
                     info.underlying = Self::packed_enum_underlying(&constants, self.model);
@@ -1019,6 +1087,7 @@ impl<'a> Parser<'a> {
                     v
                 } else { next_val };
                 constants.push((cname.clone(), val));
+                self.before_mutation();
                 if let Some(scope) = self.scopes.last_mut() { scope.enums.insert(cname, val); }
                 next_val = val.wrapping_add(1);
                 if self.eat_punct(",") { continue; }
@@ -1033,6 +1102,7 @@ impl<'a> Parser<'a> {
             } else {
                 Self::enum_underlying(&constants, self.model)
             };
+            self.before_mutation();
             if let Some(info) = self.structs.enums.get_mut(id as usize) {
                 if info.name.is_none() { info.name = name.clone(); }
                 info.constants = constants;
@@ -1417,7 +1487,7 @@ impl<'a> Parser<'a> {
         let save = self.snapshot();
         self.bump();
         match self.parse_type_name_inner() {
-            Ok(ty) if self.is_punct(")") => { self.bump(); Some(ty) }
+            Ok(ty) if self.is_punct(")") => { self.commit(save); self.bump(); Some(ty) }
             _ => { self.restore(save); None }
         }
     }
@@ -1736,6 +1806,7 @@ impl<'a> Parser<'a> {
         Ok((attrs, asm_name))
     }
     fn register_var(&mut self, name: &str, ty: Type) {
+        self.before_mutation();
         if let Some(s) = self.scopes.last_mut() { s.vars.insert(name.to_string(), ty); }
     }
     fn parse_init_list(&mut self, ds: &DeclSpec, first: Declared, first_extra: (Vec<Attr>, Option<String>), is_file: bool) -> R<Vec<RawDecl>> {
@@ -1769,6 +1840,7 @@ impl<'a> Parser<'a> {
             };
             if is_typedef {
                 if self.is_punct("=") { return Err(self.err("typedef cannot have an initializer")); }
+                self.before_mutation();
                 if let Some(s) = self.scopes.last_mut() { s.typedefs.insert(name.clone(), ty.clone()); }
                 out.push(RawDecl {
                     decl: Decl { name, ty, init: None, storage: Storage::Typedef, asm_name, attrs, span },
@@ -1899,7 +1971,7 @@ impl<'a> Parser<'a> {
                 self.push_scope();
                 for (i, pty) in params.iter().enumerate() {
                     let env_ty = pty.decay();
-                    if let Some(scope) = self.scopes.last_mut() { scope.vars.insert(synth_names[i].clone(), env_ty); }
+                    self.register_var(&synth_names[i], env_ty);
                 }
                 let prev_func = self.cur_func.replace(fname.clone());
                 let body_result = self.parse_compound_items();
@@ -2185,7 +2257,7 @@ impl<'a> Parser<'a> {
                     self.push_scope();
                     for (i, pty) in params.iter().enumerate() {
                         let env_ty = pty.decay();
-                        if let Some(scope) = self.scopes.last_mut() { scope.vars.insert(synth_names[i].clone(), env_ty); }
+                        self.register_var(&synth_names[i], env_ty);
                     }
                     let prev_func = self.cur_func.replace(first.name.clone().unwrap_or_default());
                     let body_result = self.parse_compound_items();

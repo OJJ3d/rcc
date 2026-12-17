@@ -349,6 +349,60 @@ fn unnamed_bitfield_layout_matches_target_abi() {
 }
 
 #[test]
+fn parser_checkpoint_rolls_back_lazy_mutations() {
+    let map = SourceMap::new();
+    let model = DataModel::x86_64();
+    let mut p = Parser {
+        toks: Vec::new(),
+        pos: 0,
+        map: &map,
+        model: &model,
+        opts: ParseOpts { freestanding: false, arch: Arch::X86_64 },
+        structs: crate::ast::StructTable::new(),
+        scopes: vec![Scope::default()],
+        va_list: None,
+        cur_func: None,
+        checkpoints: Vec::new(),
+    };
+    let save = p.snapshot();
+    p.create_struct_placeholder(Some("RolledBack".to_string()), false);
+    p.push_scope();
+    assert_eq!(p.structs.structs.len(), 1);
+    assert_eq!(p.scopes.len(), 2);
+    p.restore(save);
+    assert!(p.structs.structs.is_empty(), "speculative struct placeholder leaked");
+    assert_eq!(p.scopes.len(), 1, "speculative scope leaked");
+
+    let save2 = p.snapshot();
+    p.create_struct_placeholder(Some("Kept".to_string()), false);
+    p.commit(save2);
+    assert_eq!(p.structs.structs.len(), 1);
+    assert!(p.checkpoints.is_empty());
+}
+
+#[test]
+fn many_casts_with_large_struct_table_parse_linearly() {
+    let mut src = String::new();
+    for i in 0..500 {
+        src.push_str(&format!("typedef struct {{ int a{i}; long b{i}; }} S{i};\n"));
+    }
+    src.push_str("int g(int x){\n");
+    for j in 0..5000 {
+        src.push_str(&format!("  x = (int)(long)(void *)(long)x + {j};\n"));
+    }
+    src.push_str("  return x;\n}\n");
+    let start = std::time::Instant::now();
+    let tu = parse_src(&src).unwrap();
+    let elapsed = start.elapsed();
+    assert!(tu.decls.iter().any(|d| matches!(d, ExtDecl::Func(f) if f.name == "g")));
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "500 structs + 5000 casts parsed in {:?}; cast backtracking regressed to quadratic",
+        elapsed
+    );
+}
+
+#[test]
 fn syntax_errors_are_reported() {
     assert!(parse_src("int f( { return 0; }").is_err());
     assert!(parse_src("struct Broken { int x;").is_err());
