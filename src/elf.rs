@@ -1121,3 +1121,6 @@ pub fn write_ar(members: &[(String, Vec<u8>)]) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests;

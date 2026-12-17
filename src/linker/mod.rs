@@ -824,3 +824,6 @@ pub(crate) fn extract_soname(ef: &ElfFile, bias: usize) -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests;

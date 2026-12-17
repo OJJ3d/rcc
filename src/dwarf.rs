@@ -513,3 +513,6 @@ pub fn build_debug_sections(
     obj.relocs.extend(line_relocs);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
