@@ -1,6 +1,14 @@
 #ifndef _STDINT_H
 #define _STDINT_H
 
+/* Hosted glibc headers rely on <stdint.h> having pulled in <features.h>
+   (as the system stdint.h does via bits/libc-header-start.h). */
+#if __STDC_HOSTED__
+#  if __has_include(<features.h>)
+#    include <features.h>
+#  endif
+#endif
+
 typedef signed char int8_t;
 typedef short int int16_t;
 typedef int int32_t;

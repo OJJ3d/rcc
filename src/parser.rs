@@ -1729,6 +1729,19 @@ impl<'a> Parser<'a> {
     }
 
     fn required_len(&self, items: &[InitItem], elem: &Type) -> usize {
+        // `char a[] = { "text" };` is a string initializer, not a
+        // one-element array whose element is the string's address.
+        if items.len() == 1 && items[0].path.is_empty() {
+            if let Initializer::Expr(e) = &items[0].value {
+                if let ExprKind::StrLit { ty: sty, .. } = &e.kind {
+                    if matches!(elem.kind, TypeKind::Int { .. } | TypeKind::Bool | TypeKind::Enum(_)) {
+                        if let TypeKind::Array { len: ArrayLen::Const(n), .. } = &sty.kind {
+                            return *n;
+                        }
+                    }
+                }
+            }
+        }
         let per = self.init_leaf_count(elem, 0).max(1);
         let mut max_idx = 0usize;
         let mut direct_elems = 0usize;

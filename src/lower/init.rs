@@ -63,6 +63,21 @@ impl<'a> Lowerer<'a> {
                 self.store_val(addr, cv, ty, span);
             }
             Initializer::List(items) => {
+                if let TypeKind::Array { elem, .. } = &ty.kind {
+                    let ne = norm_ty(elem, self.structs());
+                    if (ne.is_integer() || matches!(ne.kind, TypeKind::Enum(_)))
+                        && items.len() == 1
+                        && items[0].path.is_empty()
+                    {
+                        if let Initializer::Expr(e) = &items[0].value {
+                            if matches!(e.kind, ExprKind::StrLit { .. }) {
+                                let e = e.clone();
+                                self.init_store(addr, ty, &Initializer::Expr(e), span);
+                                return;
+                            }
+                        }
+                    }
+                }
                 if !is_agg(ty) && !ty.is_array() {
                     if let Some(first) = items.iter().find(|it| it.path.is_empty()) {
                         self.init_store(addr, ty, &first.value, span);
@@ -1097,11 +1112,23 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn init_to_const(&mut self, ty: &Type, init: &Initializer) -> IrConst {
-        // integer array from string literal (char or wide/UTF strings)
+        // integer array from string literal (char or wide/UTF strings);
+        // braces around the literal (`char a[] = { "rip" };`) are
+        // equivalent to the unbraced form.
         if let TypeKind::Array { elem, len } = &ty.kind {
             let ne = self.norm(elem);
             if ne.is_integer() || matches!(ne.kind, TypeKind::Enum(_)) {
-                if let Initializer::Expr(e) = init {
+                let str_e = match init {
+                    Initializer::Expr(e) => Some(e),
+                    Initializer::List(items) if items.len() == 1 && items[0].path.is_empty() => {
+                        match &items[0].value {
+                            Initializer::Expr(e) => Some(e),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(e) = str_e {
                     if let ExprKind::StrLit { bytes, .. } = &e.kind {
                         let esz = size_of(elem, &self.model, self.structs()).unwrap_or(1);
                         let total = match len {
@@ -1466,6 +1493,18 @@ impl<'a> Lowerer<'a> {
                 1
             }
             Initializer::List(items) => {
+                if items.len() == 1 && items[0].path.is_empty() {
+                    if let Initializer::Expr(e) = &items[0].value {
+                        if let ExprKind::StrLit { ty: sty, .. } = &e.kind {
+                            let ne = self.norm(elem);
+                            if ne.is_integer() || matches!(ne.kind, TypeKind::Enum(_)) {
+                                if let TypeKind::Array { len: ArrayLen::Const(n), .. } = &sty.kind {
+                                    return *n;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut total_leaves = 0usize;
                 let mut max_idx = 0usize;
                 let mut direct_elems = 0usize;
