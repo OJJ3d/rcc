@@ -3,7 +3,7 @@ use crate::token::{CharKind, SourceMap, TokKind, Token};
 
 fn tokenize_c(src: &str) -> Vec<Token> {
     let map = SourceMap::new();
-    tokenize_asm(src, 0, &map, false).expect("tokenize_asm failed")
+    tokenize_asm(src, 0, &map, false, false, false).expect("tokenize_asm failed")
 }
 
 fn descs(src: &str) -> Vec<String> {
@@ -121,7 +121,7 @@ fn header_name_after_include() {
 #[test]
 fn lexer_reports_unterminated_literals() {
     let map = SourceMap::new();
-    assert!(tokenize_asm("\"unterminated", 0, &map, false).is_err());
-    assert!(tokenize_asm("'\\x'", 0, &map, false).is_err());
-    assert!(tokenize_asm("/* never closed", 0, &map, false).is_err());
+    assert!(tokenize_asm("\"unterminated", 0, &map, false, false, false).is_err());
+    assert!(tokenize_asm("'\\x'", 0, &map, false, false, false).is_err());
+    assert!(tokenize_asm("/* never closed", 0, &map, false, false, false).is_err());
 }
