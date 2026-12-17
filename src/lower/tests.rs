@@ -413,6 +413,24 @@ fn struct_aggregate_field_compound_literal_init_is_inlined() {
 }
 
 #[test]
+fn weak_extern_declarations_emit_weak_directives() {
+    let m = lower_src(
+        "extern int weak_var __attribute__((weak));\n\
+         extern void weak_fn(void) __attribute__((weak));\n\
+         int use(void) { return weak_var + (weak_fn != 0); }\n\
+         int def_var __attribute__((weak)) = 5;\n\
+         __attribute__((weak)) void def_fn(void) {}\n",
+        false,
+    );
+    assert!(m.top_asm.iter().any(|l| l == ".weak weak_var"), "top_asm: {:?}", m.top_asm);
+    assert!(m.top_asm.iter().any(|l| l == ".weak weak_fn"), "top_asm: {:?}", m.top_asm);
+    assert!(!m.top_asm.iter().any(|l| l == ".weak def_var"), "defined weak var must not be emitted as extern: {:?}", m.top_asm);
+    assert!(!m.top_asm.iter().any(|l| l == ".weak def_fn"), "defined weak fn must not be emitted as extern: {:?}", m.top_asm);
+    assert!(m.globals.iter().find(|g| g.name == "def_var").expect("def_var").weak);
+    assert!(m.functions.iter().find(|f| f.name == "def_fn").expect("def_fn").weak);
+}
+
+#[test]
 fn returning_calls_and_unreachable_builtin_preserved() {
     let ir = compile_opt_noreturn(
         "int helper(int x);\n\

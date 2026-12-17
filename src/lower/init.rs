@@ -1587,6 +1587,13 @@ impl<'a> Lowerer<'a> {
 
     // ---------- global registration ----------
 
+    pub(super) fn note_weak_extern(&mut self, emitted: &str) {
+        let line = format!(".weak {}", emitted);
+        if !self.out.top_asm.iter().any(|l| l == &line) {
+            self.out.top_asm.push(line);
+        }
+    }
+
     pub(super) fn record_func_symbol(&mut self, name: String, ty: Type, emitted: String, sig: Option<FuncSig>, noreturn: bool) {
         // Attributes from any declaration or the definition accumulate; a
         // redeclaration without the attribute must not drop it.
@@ -1605,6 +1612,9 @@ impl<'a> Lowerer<'a> {
                 ExtDecl::Func(fd) => {
                     let sig = sig_of(&fd.ty);
                     let emitted = fd.asm_name.clone().unwrap_or_else(|| fd.name.clone());
+                    if fd.body.is_none() && has_attr_named(&fd.attrs, &["weak"]) {
+                        self.note_weak_extern(&emitted);
+                    }
                     self.record_func_symbol(fd.name.clone(), fd.ty.clone(), emitted, sig, has_attr_named(&fd.attrs, &["noreturn"]));
                 }
                 ExtDecl::Var(decl) => {
@@ -1614,6 +1624,12 @@ impl<'a> Lowerer<'a> {
                     if decl.ty.is_func() {
                         let sig = sig_of(&decl.ty);
                         let emitted = decl.asm_name.clone().unwrap_or_else(|| decl.name.clone());
+                        if decl.init.is_none()
+                            && (decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal)
+                            && has_attr_named(&decl.attrs, &["weak"])
+                        {
+                            self.note_weak_extern(&emitted);
+                        }
                         self.record_func_symbol(decl.name.clone(), decl.ty.clone(), emitted, sig, has_attr_named(&decl.attrs, &["noreturn"]));
                         continue;
                     }
@@ -1623,6 +1639,12 @@ impl<'a> Lowerer<'a> {
                     // the emitted symbol name.
                     let reg_asm = if decl.storage == Storage::Register { decl.asm_name.clone() } else { None };
                     let emitted = if reg_asm.is_some() { decl.name.clone() } else { decl.asm_name.clone().unwrap_or_else(|| decl.name.clone()) };
+                    if (decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal)
+                        && decl.init.is_none()
+                        && has_attr_named(&decl.attrs, &["weak"])
+                    {
+                        self.note_weak_extern(&emitted);
+                    }
                     let is_tls = decl.storage == Storage::ThreadLocal
                         || decl.storage == Storage::StaticThreadLocal
                         || decl.storage == Storage::ExternThreadLocal;
