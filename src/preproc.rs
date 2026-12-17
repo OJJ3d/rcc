@@ -2817,3 +2817,6 @@ impl IfParser {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

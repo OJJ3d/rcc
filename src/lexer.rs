@@ -1168,3 +1168,6 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 }
+
+#[cfg(test)]
+mod tests;
