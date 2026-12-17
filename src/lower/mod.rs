@@ -385,6 +385,19 @@ fn attr_str_arg(attrs: &[crate::ast::Attr], names: &[&str]) -> Option<String> {
     None
 }
 
+fn attr_int_arg(attrs: &[crate::ast::Attr], names: &[&str]) -> Option<i32> {
+    for a in attrs {
+        if names.contains(&a.name.as_str()) {
+            for arg in &a.args {
+                if let crate::ast::AttrArg::Num(n) = arg {
+                    return Some(*n as i32);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn has_attr_named(attrs: &[crate::ast::Attr], names: &[&str]) -> bool {
     attrs.iter().any(|a| names.contains(&a.name.as_str()))
 }

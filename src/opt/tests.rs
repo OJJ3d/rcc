@@ -129,6 +129,10 @@ fn prune_unreachable_blocks_even_at_o0() {
         weak: false,
         alias: None,
         used: false,
+        constructor: false,
+        destructor: false,
+        ctor_priority: None,
+        dtor_priority: None,
     };
     let mut m = IrModule { functions: vec![f], globals: vec![], top_asm: vec![], tls_globals: vec![] };
     optimize(&mut m, OptLevel::O0, &model);

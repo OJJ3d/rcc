@@ -150,6 +150,33 @@ pub fn compile_module(
         gen.generate()?;
         prog.items.append(&mut gen.items);
         prog.symbols.push(gen.symbol);
+        if f.constructor || f.destructor {
+            let ptr_sz = model.ptr_size;
+            let is64 = model.is64();
+            for (enabled, prio, base) in [
+                (f.constructor, f.ctor_priority, ".init_array"),
+                (f.destructor, f.dtor_priority, ".fini_array"),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let sect = match prio {
+                    Some(p) => format!("{}.{:05}", base, p),
+                    None => base.to_string(),
+                };
+                prog.items.push(AsmItem::Section {
+                    name: sect,
+                    flags: SHF_ALLOC | SHF_WRITE,
+                    entsize: ptr_sz as u64,
+                });
+                prog.items.push(AsmItem::Align(ptr_sz));
+                prog.items.push(AsmItem::DataReloc {
+                    kind: if is64 { RelocKind::Abs64 } else { RelocKind::Abs32 },
+                    sym: f.name.clone(),
+                    addend: 0,
+                });
+            }
+        }
     }
     for g in &m.globals {
         emit_global(&mut prog, &ctx, g);

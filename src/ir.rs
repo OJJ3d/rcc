@@ -140,6 +140,13 @@ pub struct IrFunction {
     pub weak: bool,
     pub alias: Option<String>,
     pub used: bool,
+    /// `__attribute__((constructor))` / `((destructor))` with optional
+    /// priority: the compiler emits a function-pointer entry in
+    /// `.init_array` / `.fini_array` (GCC-compatible init/fini registration).
+    pub constructor: bool,
+    pub destructor: bool,
+    pub ctor_priority: Option<i32>,
+    pub dtor_priority: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

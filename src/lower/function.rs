@@ -131,6 +131,8 @@ impl<'a> Lowerer<'a> {
         // error/warning attribute diagnostics are reported by the driver
         // after optimization (calls the optimizer proves dead, e.g. kernel
         // FIELD_PREP bad-mask guards, must not diagnose).
+        let is_constructor = has_attr_named(&fd.attrs, &["constructor"]);
+        let is_destructor = has_attr_named(&fd.attrs, &["destructor"]);
         Ok(IrFunction {
             name: emitted,
             ty: fd.ty.clone(),
@@ -143,7 +145,11 @@ impl<'a> Lowerer<'a> {
             section: attr_str_arg(&fd.attrs, &["section"]),
             weak: has_attr_named(&fd.attrs, &["weak"]),
             alias: attr_str_arg(&fd.attrs, &["alias"]),
-            used: has_attr_named(&fd.attrs, &["used"]),
+            used: has_attr_named(&fd.attrs, &["used"]) || is_constructor || is_destructor,
+            constructor: is_constructor,
+            destructor: is_destructor,
+            ctor_priority: attr_int_arg(&fd.attrs, &["constructor"]),
+            dtor_priority: attr_int_arg(&fd.attrs, &["destructor"]),
         })
     }
 
