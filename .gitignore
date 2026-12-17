@@ -1,0 +1,16 @@
+/target/
+/a
+/b
+/c2
+/d
+/e
+/f
+/x
+/a.c
+/b.c
+/c2.c
+/d.c
+/e.c
+/f.c
+/x.c
+*.log

@@ -1,0 +1,14 @@
+[package]
+name = "rcc"
+version = "0.1.0"
+edition = "2021"
+description = "From-scratch C compiler (Rust, std only) targeting Linux x86/x86-64 ELF"
+license = "MIT"
+
+[[bin]]
+name = "rcc"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+debug = false
