@@ -393,6 +393,26 @@ fn array_aggregate_compound_literal_init_is_inlined() {
 }
 
 #[test]
+fn struct_aggregate_field_compound_literal_init_is_inlined() {
+    let m = lower_src(
+        "struct S { int a; int b; };\n\
+         struct E { struct S s; void *p; const char *n; };\n\
+         int g;\n\
+         struct E e = { (struct S){1, 2}, &g, \"name\" };\n",
+        false,
+    );
+    let e = m.globals.iter().find(|g| g.name == "e").expect("e global");
+    match e.init.as_ref().expect("e init") {
+        IrConst::Struct(vals) => {
+            assert_eq!(vals[0], IrConst::Struct(vec![IrConst::Int(1), IrConst::Int(2)]));
+            assert_eq!(vals[1], IrConst::Global("g".to_string(), 0));
+            assert!(matches!(&vals[2], IrConst::Global(name, 0) if name.starts_with(".L.str")));
+        }
+        other => panic!("expected inline struct field constant, got {:?}", other),
+    }
+}
+
+#[test]
 fn returning_calls_and_unreachable_builtin_preserved() {
     let ir = compile_opt_noreturn(
         "int helper(int x);\n\

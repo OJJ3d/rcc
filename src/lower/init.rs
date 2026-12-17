@@ -1439,8 +1439,40 @@ impl<'a> Lowerer<'a> {
                                     .unwrap_or(leaves.len());
                             }
                         }
-                        Initializer::Expr(_) => {
+                        Initializer::Expr(e) => {
+                            let mut whole_field = false;
                             if leaf_cursor < leaves.len() {
+                                if let Some(Step::FieldIdx(fi)) = leaves[leaf_cursor].0.first() {
+                                    if *fi < fields.len() {
+                                        let fty = &fields[*fi].ty;
+                                        let ety = self.type_of_expr(e);
+                                        if (is_agg(fty) || fty.is_array())
+                                            && ety.unqualified() == fty.unqualified()
+                                        {
+                                            // A compatible whole aggregate expression
+                                            // initializes the field itself rather than
+                                            // brace-eliding into its first byte leaf.
+                                            let tyc = ty.clone();
+                                            let fi = *fi;
+                                            self.set_path_into(
+                                                &mut node,
+                                                &tyc,
+                                                &[Step::FieldIdx(fi)],
+                                                &item.value,
+                                            );
+                                            field_cursor = fi + 1;
+                                            leaf_cursor = leaves
+                                                .iter()
+                                                .position(|(p, _)| {
+                                                    p.first().map(|s| matches!(s, Step::FieldIdx(i) if *i >= field_cursor)).unwrap_or(false)
+                                                })
+                                                .unwrap_or(leaves.len());
+                                            whole_field = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !whole_field && leaf_cursor < leaves.len() {
                                 let lp = leaves[leaf_cursor].0.clone();
                                 let tyc = ty.clone();
                                 self.set_path_into(&mut node, &tyc, &lp, &item.value);
