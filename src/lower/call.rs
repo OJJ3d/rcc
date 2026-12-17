@@ -372,7 +372,7 @@ impl<'a> Lowerer<'a> {
             self.const_int(0, Type::ptr(Type::void()), span)
         };
         let tail = tail_hint
-            && sig.as_ref().map(|s| self.norm(&s.ret).unqualified() == self.norm(&self.cur_ret).unqualified()).unwrap_or(false);
+            && sig.as_ref().map(|s| self.norm(&s.ret).same_unqualified(&self.norm(&self.cur_ret))).unwrap_or(false);
         let call = self.emit(InstrKind::Call { callee, args: arg_vals, sizes: arg_sizes, tail, chain: pending_chain }, ret_ty.clone(), span);
         if let Some((msg, is_error)) = attr_diag {
             self.deferred_attr_diags.push((call, span, msg, is_error));

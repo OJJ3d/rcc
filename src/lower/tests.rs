@@ -939,6 +939,65 @@ fn union_designated_initializers_keep_all_anonymous_struct_fields() {
 }
 
 #[test]
+fn same_unqualified_ignores_declaration_alignment_overrides() {
+    use crate::ast::ArrayLen;
+    let base = Type::int(32, true);
+    let mut aligned = base.clone();
+    aligned.align_override = Some(16);
+    assert!(base.same_unqualified(&aligned));
+    assert!(!base.same_unqualified(&Type::int(32, false)));
+    let mut ptr_a = Type::ptr(aligned.clone());
+    ptr_a.align_override = Some(8);
+    let ptr_b = Type::ptr(base.clone());
+    assert!(
+        ptr_a.same_unqualified(&ptr_b),
+        "pointer pointee alignment override must be ignored"
+    );
+    let arr_a = Type::array(aligned.clone(), ArrayLen::Const(4));
+    let arr_b = Type::array(base.clone(), ArrayLen::Const(4));
+    assert!(
+        arr_a.same_unqualified(&arr_b),
+        "array element alignment override must be ignored"
+    );
+    let fn_a = Type::func(aligned.clone(), vec![aligned.clone()], false);
+    let fn_b = Type::func(base.clone(), vec![base.clone()], false);
+    assert!(
+        fn_a.same_unqualified(&fn_b),
+        "function signature alignment override must be ignored"
+    );
+    let mut const_base = base.clone();
+    const_base.quals.is_const = true;
+    assert!(
+        !Type::ptr(const_base).same_unqualified(&ptr_b),
+        "nested qualifiers remain significant"
+    );
+}
+
+#[test]
+fn aligned_variable_compound_literal_global_init_is_preserved() {
+    let m = lower_src(
+        "struct lock { int raw; unsigned magic; void *owner; };\n\
+         typedef struct lock lock_t;\n\
+         static __attribute__((aligned(64))) lock_t l2 = (lock_t){ .raw = 0, .magic = 0xdead4ead, .owner = (void *)-1L };\n\
+         lock_t *get_l2(void) { return &l2; }\n",
+        false,
+    );
+    let l2 = m.globals.iter().find(|g| g.name == "l2").expect("l2 global");
+    assert_eq!(l2.align_override, Some(64), "aligned declaration must keep its alignment override");
+    match l2.init.as_ref().expect("l2 init") {
+        IrConst::Struct(fields) => {
+            assert_eq!(fields[0], IrConst::Int(0));
+            assert_eq!(fields[1], IrConst::Int(0xdead4ead), "magic field lost from aligned initializer: {fields:?}");
+            assert!(
+                matches!(fields[2], IrConst::Int(v) if v as u64 == u64::MAX),
+                "owner field lost from aligned initializer: {fields:?}"
+            );
+        }
+        other => panic!("expected struct initializer for l2, got {other:?}"),
+    }
+}
+
+#[test]
 fn block_scope_static_initializers_reference_self_and_sibling_statics() {
     let m = lower_src(
         "struct list_head { struct list_head *next, *prev; };\n\

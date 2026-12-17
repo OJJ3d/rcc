@@ -149,6 +149,31 @@ impl Type {
         c.noreturn = false;
         c
     }
+    /// Compare types after dropping top-level qualifiers/noreturn and
+    /// declaration-level alignment overrides (`aligned(N)` / `_Alignas`)
+    /// at every nesting level. Alignment overrides affect object placement,
+    /// not type identity for conversion, assignment, or initializer matching.
+    pub fn same_unqualified(&self, other: &Type) -> bool {
+        fn clear_align(t: &mut Type) {
+            t.align_override = None;
+            match &mut t.kind {
+                TypeKind::Pointer(p) => clear_align(p),
+                TypeKind::Array { elem, .. } => clear_align(elem),
+                TypeKind::Func { ret, params, .. } => {
+                    clear_align(ret);
+                    for p in params {
+                        clear_align(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut a = self.unqualified();
+        let mut b = other.unqualified();
+        clear_align(&mut a);
+        clear_align(&mut b);
+        a == b
+    }
     /// Function, or pointer chain to function, declared noreturn.
     pub fn is_noreturn_func(&self) -> bool {
         match &self.kind {

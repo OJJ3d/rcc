@@ -1574,7 +1574,7 @@ fn copy_propagate(f: &mut IrFunction, model: &DataModel) -> bool {
                 InstrKind::Cast(crate::ir::CastKind::BitCast, a) => {
                     let st = tmap.get(a);
                     if let Some(st) = st {
-                        if st.unqualified() == i.ty.unqualified()
+                        if st.same_unqualified(&i.ty)
                             || (st.is_pointer() && i.ty.is_pointer())
                         {
                             subst.insert(i.id, *a);

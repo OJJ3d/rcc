@@ -86,7 +86,7 @@ impl<'a> Lowerer<'a> {
             };
             ir_params.push(IrParam { name: pname.clone(), ty: recv_ty.clone() });
             let addr = self.emit(InstrKind::Alloca { count: None }, Type::ptr(pty.clone()), span);
-            if recv_ty.unqualified() == pty.unqualified() {
+            if recv_ty.same_unqualified(&pty) {
                 self.emit(InstrKind::Store { ptr: addr, val: ValueId(i as u32) }, pty.clone(), span);
             } else {
                 let cv = self.convert(ValueId(i as u32), &recv_ty, &pty, span);

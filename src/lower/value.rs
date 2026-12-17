@@ -7,7 +7,7 @@ impl<'a> Lowerer<'a> {
         }
         let nf = self.norm(from);
         let nt = self.norm(to);
-        if nf.unqualified() == nt.unqualified() {
+        if nf.same_unqualified(&nt) {
             return v;
         }
         // GNU vector conversions: lane-wise convert, scalar splat, lane 0.
@@ -182,7 +182,7 @@ impl<'a> Lowerer<'a> {
     pub(super) fn promote(&mut self, v: ValueId, from: &Type, span: Span) -> (ValueId, Type) {
         let nf = self.norm(from);
         let pt = promote_int(&nf, &self.model);
-        if pt.unqualified() == nf.unqualified() {
+        if pt.same_unqualified(&nf) {
             return (v, from.clone());
         }
         let r = self.convert(v, from, &pt, span);

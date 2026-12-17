@@ -37,7 +37,7 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 if let ExprKind::CompoundLit { ty: cty, init: cinit } = &e.kind {
-                    if cty.unqualified() == ty.unqualified() {
+                    if cty.same_unqualified(&ty) {
                         self.init_store(addr, ty, cinit, span);
                         return;
                     }
@@ -160,7 +160,7 @@ impl<'a> Lowerer<'a> {
                             elide_elem = None;
                             elide_leaf = 0;
                         }
-                        Initializer::Expr(e) if is_agg(&elem) && self.type_of_expr(e).unqualified() == elem.unqualified() => {
+                        Initializer::Expr(e) if is_agg(&elem) && self.type_of_expr(e).same_unqualified(&elem) => {
                             // Whole-element struct initializer (no brace elision).
                             if known_n.map(|n| cursor < n).unwrap_or(true) {
                                 let taddr = self.ptr_add_offset(addr, (cursor * esz) as i64, Type::ptr(elem.clone()), span);
@@ -264,7 +264,7 @@ impl<'a> Lowerer<'a> {
                                     Some(Step::FieldIdx(fi)) if *fi < fields.len() => {
                                         let fty = &fields[*fi].ty;
                                         let ety = self.type_of_expr(e);
-                                        if is_agg(fty) && ety.unqualified() == fty.unqualified() {
+                                        if is_agg(fty) && ety.same_unqualified(&fty) {
                                             Some(*fi)
                                         } else { None }
                                     }
@@ -1300,7 +1300,7 @@ impl<'a> Lowerer<'a> {
         match init {
             Initializer::Expr(e) => {
                 if let ExprKind::CompoundLit { ty: cty, init: cinit } = &e.kind {
-                    if cty.unqualified() == ty.unqualified() {
+                    if cty.same_unqualified(&ty) {
                         return self.init_to_const(ty, cinit);
                     }
                 }
@@ -1433,7 +1433,7 @@ impl<'a> Lowerer<'a> {
                         }
                         Initializer::Expr(e)
                             if is_agg(&elem)
-                                && self.type_of_expr(e).unqualified() == elem.unqualified() =>
+                                && self.type_of_expr(e).same_unqualified(&elem) =>
                         {
                             // Whole-element aggregate expression (e.g. GUID_INIT
                             // compound literal): do not brace-elide into leaves.
@@ -1508,7 +1508,7 @@ impl<'a> Lowerer<'a> {
         match init {
             Initializer::Expr(e) => {
                 if let ExprKind::CompoundLit { ty: cty, init: cinit } = &e.kind {
-                    if cty.unqualified() == ty.unqualified() {
+                    if cty.same_unqualified(&ty) {
                         return self.fill_struct_const(ty, cinit);
                     }
                 }
@@ -1566,7 +1566,7 @@ impl<'a> Lowerer<'a> {
                                         let fty = &fields[*fi].ty;
                                         let ety = self.type_of_expr(e);
                                         if (is_agg(fty) || fty.is_array())
-                                            && ety.unqualified() == fty.unqualified()
+                                            && ety.same_unqualified(&fty)
                                         {
                                             // A compatible whole aggregate expression
                                             // initializes the field itself rather than
