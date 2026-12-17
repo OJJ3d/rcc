@@ -731,6 +731,27 @@ fn is_null_pointer_constant(
     const_eval_int(e, env, enum_const, structs, model) == Some(0)
 }
 
+/// Local variable declarations visible to the final expression of a GNU
+/// statement expression. The parser pops the inner scope before callers ask
+/// for the expression's type, so type_of must recover these bindings from the
+/// retained statement AST.
+fn stmt_expr_local_decls(body: &[Stmt]) -> Vec<(String, Type)> {
+    let mut locals: Vec<(String, Type)> = Vec::new();
+    for s in body {
+        if let StmtKind::Decl(d) = &s.kind {
+            if d.name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = locals.iter_mut().find(|(n, _)| n == &d.name) {
+                existing.1 = d.ty.clone();
+            } else {
+                locals.push((d.name.clone(), d.ty.clone()));
+            }
+        }
+    }
+    locals
+}
+
 pub fn type_of(
     e: &Expr,
     env: &dyn Fn(&str) -> Option<Type>,
@@ -910,10 +931,20 @@ pub fn type_of(
         }
         ExprKind::Comma { rhs, .. } => type_of(rhs, env, enum_const, structs, model),
         ExprKind::StmtExpr { body } => {
-            // type of last expression statement
+            // type of last expression statement, with declarations from the
+            // statement expression's own body in scope.
+            let locals = stmt_expr_local_decls(body);
+            let env_with_locals = |name: &str| -> Option<Type> {
+                locals
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, t)| t.clone())
+                    .or_else(|| env(name))
+            };
             for s in body.iter().rev() {
                 if let StmtKind::Expr(Some(e)) = &s.kind {
-                    return type_of(e, env, enum_const, structs, model);
+                    return type_of(e, &env_with_locals, enum_const, structs, model);
                 }
             }
             Type::void()

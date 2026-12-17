@@ -493,6 +493,52 @@ fn const_eval_folds_bit_builtins() {
 }
 
 #[test]
+fn stmt_expr_type_preserves_inner_locals() {
+    let tu = parse_src("int ok = ({ unsigned int v = 1; v; });").unwrap();
+    let model = DataModel::x86_64();
+    let decl = var(&tu, "ok");
+    let expr = match decl.init.as_ref().unwrap() {
+        Initializer::Expr(e) => e,
+        other => panic!("expected scalar initializer, got {:?}", other),
+    };
+    let ty = crate::ast::type_of(expr, &|_| None, &|_| None, &tu.structs, &model);
+    assert!(
+        matches!(ty.kind, TypeKind::Int { bits: 32, signed: false, .. }),
+        "statement expression lost inner local type: {:?}",
+        ty.kind
+    );
+
+    let src = r#"
+#define __is_constexpr(x) (sizeof(int) == sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8)))
+#define is_signed_type(type) (((type)(-1)) < ((type)1))
+#define __is_signed(x) __builtin_choose_expr(__is_constexpr(is_signed_type(typeof(x))), is_signed_type(typeof(x)), 0)
+_Static_assert(__is_signed(({ unsigned int v = 1; v; })) == 0, "stmt expr unsigned lost");
+"#;
+    let tu2 = parse_src(src).unwrap();
+    let cond = tu2
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            ExtDecl::StaticAssert { cond, .. } => Some(cond),
+            _ => None,
+        })
+        .expect("static assert");
+    let val = const_eval_int(cond, &|_| None, &|_| None, &tu2.structs, &model);
+    assert_eq!(val, Some(1), "__is_signed lost unsigned local in statement expression");
+
+    let tu3 = parse_src(
+        "int same = __builtin_types_compatible_p(typeof(({ unsigned int v = 1; v; })), unsigned int);",
+    )
+    .unwrap();
+    let same = var(&tu3, "same");
+    let expr = match same.init.as_ref().unwrap() {
+        Initializer::Expr(e) => e,
+        other => panic!("expected scalar initializer, got {:?}", other),
+    };
+    assert_eq!(const_eval_int(expr, &|_| None, &|_| None, &tu3.structs, &model), Some(1));
+}
+
+#[test]
 fn syntax_errors_are_reported() {
     assert!(parse_src("int f( { return 0; }").is_err());
     assert!(parse_src("struct Broken { int x;").is_err());
