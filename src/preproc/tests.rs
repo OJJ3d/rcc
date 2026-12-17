@@ -134,6 +134,89 @@ fn stringify_decodes_backslashes_like_c_string_literals() {
 }
 
 #[test]
+fn asm_cpp_hash_comment_with_apostrophe_is_skipped() {
+    let mut opts = PreprocOpts::default();
+    opts.assembly = true;
+    opts.hash_comment = false;
+    opts.dollar_ident = true;
+    let mut map = SourceMap::new();
+    let src = "# Check the trans_pgd_stub_vectors didn't overflow\n\
+               \tmov x0, #1\n\
+               # Another comment with 'apostrophe'\n\
+               \tstr x1, [x0, #8]\n";
+    let r = preprocess_stdin(src, &mut map, &opts).expect("asm preprocess");
+    let out = tokens_to_source(&r.tokens, &map, true, true);
+    assert!(out.contains("mov x0, #1"), "immediate/directive tokens lost: {}", out);
+    assert!(out.contains("str x1, [x0, #8]"), "immediate tokens lost: {}", out);
+    assert!(!out.contains("overflow"), "comment leaked into output: {}", out);
+    assert!(!out.contains("apostrophe"), "comment leaked into output: {}", out);
+}
+
+#[test]
+fn asm_cpp_keeps_directives_and_continuations() {
+    let mut opts = PreprocOpts::default();
+    opts.assembly = true;
+    opts.hash_comment = false;
+    opts.dollar_ident = true;
+    let mut map = SourceMap::new();
+    let src = "#define A (2)\n\
+               \tmov x0, #A\n\
+               \tmacro \\\n\
+               \t\tA, x0\n\
+               \t.ifnc \\fixup,\n\
+               \tfoo \\fixup\n\
+               \tCALL(a, b,\n\
+               \t\tc)\n";
+    let r = preprocess_stdin(src, &mut map, &opts).expect("asm preprocess");
+    let out = tokens_to_source(&r.tokens, &map, true, true);
+    let lines: Vec<&str> = out.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    assert!(lines.contains(&"mov x0, #(2)"), "directive/immediate mismatch: {:?}", lines);
+    assert!(
+        lines.iter().any(|l| l.contains("macro") && l.contains("(2), x0")),
+        "spliced line with macro expansion was split: {:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with(".ifnc") && l.ends_with(',')),
+        "comma-ending directive line was merged: {:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("foo")),
+        "line after .ifnc was merged: {:?}",
+        lines
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("CALL(") && l.contains('c')),
+        "parenthesized macro call continuation was split: {:?}",
+        lines
+    );
+}
+
+#[test]
+fn asm_cpp_preserves_dollar_immediates_and_symbols() {
+    // RISC-V: $ is an identifier character (GNU symbol names).
+    let mut rv = PreprocOpts::default();
+    rv.assembly = true;
+    rv.hash_comment = true;
+    rv.dollar_ident = true;
+    let mut map = SourceMap::new();
+    let r = preprocess_stdin("\tla t0, __global_pointer$\n", &mut map, &rv).expect("riscv asm");
+    let out = tokens_to_source(&r.tokens, &map, true, true);
+    assert!(out.contains("__global_pointer$"), "riscv symbol lost: {}", out);
+
+    // x86: $ introduces immediates and must stay glued to the operand.
+    let mut x86 = PreprocOpts::default();
+    x86.assembly = true;
+    x86.hash_comment = true;
+    x86.dollar_ident = false;
+    let mut map2 = SourceMap::new();
+    let r2 = preprocess_stdin("\tmovl $1, %eax\n", &mut map2, &x86).expect("x86 asm");
+    let out2 = tokens_to_source(&r2.tokens, &map2, true, true);
+    assert!(out2.contains("$1"), "x86 immediate lost: {}", out2);
+}
+
+#[test]
 fn predefined_macros_and_line_directive_affect_expansion() {
     let mut opts = PreprocOpts::default();
     opts.predefined.push(("FOO".to_string(), "41".to_string()));

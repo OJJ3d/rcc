@@ -119,6 +119,19 @@ fn header_name_after_include() {
 }
 
 #[test]
+fn asm_line_start_hash_comment_skipped_when_hash_is_immediate() {
+    let map = SourceMap::new();
+    let toks = tokenize_asm("# comment didn't overflow\n\tmov x0, #1\n", 0, &map, true, false, true)
+        .expect("tokenize asm");
+    let d: Vec<String> = toks
+        .iter()
+        .filter(|t| !matches!(t.kind, TokKind::Eof))
+        .map(|t| t.describe())
+        .collect();
+    assert_eq!(d, vec!["mov", "x0", ",", "#", "1"]);
+}
+
+#[test]
 fn lexer_reports_unterminated_literals() {
     let map = SourceMap::new();
     assert!(tokenize_asm("\"unterminated", 0, &map, false, false, false).is_err());

@@ -104,6 +104,7 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
     let mut stack: Vec<u32> = Vec::new();
     let mut at_line_start = true;
     let mut prev_spell: Option<String> = None;
+    let mut paren_depth: usize = 0;
     for tok in tokens {
         if matches!(tok.kind, TokKind::Eof) { continue; }
         let cur_spell = spell_mode(tok, assembly);
@@ -138,12 +139,17 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
             out.push_str(&cur_spell);
             at_line_start = false;
             prev_spell = Some(cur_spell);
+            update_paren_depth(&mut paren_depth, tok);
             continue;
         }
         // Join spliced logical lines, and lines continued after a comma
-        // (asm macro invocations continued in source; synthesized macro-
-        // expansion tokens lose splice info but keep the trailing comma).
-        let joined = tok.spliced_before || prev_spell.as_deref().map(|p| p.ends_with(',')).unwrap_or(false);
+        // inside an open parenthesized macro argument list (asm macro
+        // invocations continued in source; synthesized macro-expansion tokens
+        // lose splice info but keep the trailing comma). A line ending in a
+        // comma outside parentheses is a real statement boundary (kernel
+        // `.ifnc \fixup,` must stay on its own line).
+        let joined = tok.spliced_before
+            || (paren_depth > 0 && prev_spell.as_deref().map(|p| p.ends_with(',')).unwrap_or(false));
         if line != prev_line && !joined {
             if suppress_markers {
                 out.push('\n');
@@ -188,9 +194,18 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
             prev_spell = Some(cur_spell);
             prev_line = line;
         }
+        update_paren_depth(&mut paren_depth, tok);
     }
     if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
     out
+}
+
+fn update_paren_depth(depth: &mut usize, tok: &Token) {
+    match &tok.kind {
+        TokKind::Punct(p) if p == "(" => *depth += 1,
+        TokKind::Punct(p) if p == ")" => *depth = depth.saturating_sub(1),
+        _ => {}
+    }
 }
 
 /// Dump predefined + user macros as #define lines for -dM -E.
@@ -1275,7 +1290,9 @@ impl Preproc {
                         continue;
                     }
                 }
-                out.push(ITok::new(self.builtin_token(&name, &tok.tok)));
+                let mut bt = ITok::new(self.builtin_token(&name, &tok.tok));
+                bt.tok.spliced_before = tok.tok.spliced_before;
+                out.push(bt);
                 continue;
             }
             out.push(tok);
@@ -1580,6 +1597,7 @@ impl Preproc {
         if let Some(first) = v.first_mut() {
             first.tok.at_beg = inv.tok.at_beg;
             first.tok.has_space = inv.tok.has_space;
+            first.tok.spliced_before = inv.tok.spliced_before;
         }
         v
     }
@@ -1723,6 +1741,7 @@ impl Preproc {
         if let Some(first) = pasted.first_mut() {
             first.tok.at_beg = inv.tok.at_beg;
             first.tok.has_space = inv.tok.has_space;
+            first.tok.spliced_before = inv.tok.spliced_before;
         }
         Ok(pasted)
     }

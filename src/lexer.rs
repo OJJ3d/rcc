@@ -544,14 +544,18 @@ impl<'a> Lexer<'a> {
                     self.line_directive = false;
                 }
                 // Assembly mode: `#` starts a comment to end-of-line when
-                // not at line start and the line is not a `#directive` line
+                // not at line start (only on targets where `#` is not an
+                // immediate marker) and the line is not a `#directive` line
                 // (directive lines keep `#` for #define/# stringification).
                 // At line start (after whitespace), `#` is only a directive
                 // when followed by an actual directive name or a line-marker
                 // number (e.g. `# 1 "file"`); otherwise it is a GAS comment
-                // (kernel header.S has indented `# ... Don't` comments).
-                Some(b'#') if self.assembly && self.hash_comment && !self.line_directive
-                    && (!self.at_bol || !self.asm_hash_starts_directive()) =>
+                // on every target (kernel trans_pgd-asm.S has a leading
+                // `# ... didn't` comment, and AArch64 `#` is an immediate
+                // only mid-line).
+                Some(b'#') if self.assembly && !self.line_directive
+                    && ((!self.at_bol && self.hash_comment)
+                        || (self.at_bol && !self.asm_hash_starts_directive())) =>
                 {
                     self.pending_space = true;
                     while let Some(c) = self.peek() {
