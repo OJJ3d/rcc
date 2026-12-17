@@ -247,6 +247,7 @@ pub(super) struct Assembler {
     pub la_counter: u32,
     pub option_stack: Vec<()>,
     pub rvc: bool,
+    pub eflags: u32,
 }
 
 impl Assembler {
@@ -265,6 +266,7 @@ impl Assembler {
             la_counter: 0,
             option_stack: Vec::new(),
             rvc: true,
+            eflags: 4,
         }
     }
 
@@ -396,7 +398,12 @@ fn default_section_attrs(name: &str) -> (u32, u64, u64) {
 }
 
 pub fn assemble_text(text: &str, display: &str) -> Result<Vec<u8>, String> {
+    assemble_text_with_eflags(text, display, 4)
+}
+
+pub fn assemble_text_with_eflags(text: &str, display: &str, eflags: u32) -> Result<Vec<u8>, String> {
     let mut a = Assembler::new(display);
+    a.eflags = eflags;
     a.ensure_initial_section();
     a.assemble_source(text)?;
     a.finish()
@@ -2576,9 +2583,9 @@ impl Assembler {
             relocs,
         };
         let mut bytes = write_object(&obj, 243, true);
-        // e_flags = EF_RISCV_FLOAT_ABI_DOUBLE (0x4) for LP64D.
+        // e_flags carries the RISC-V float ABI (0 soft, 2 single, 4 double).
         if bytes.len() >= 52 {
-            bytes[48..52].copy_from_slice(&4u32.to_le_bytes());
+            bytes[48..52].copy_from_slice(&self.eflags.to_le_bytes());
         }
         Ok(bytes)
     }

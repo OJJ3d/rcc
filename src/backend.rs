@@ -92,6 +92,6 @@ pub fn assemble_text(text: &str, tgt: &TargetInfo, display: &str) -> Result<Vec<
             crate::asm::assemble_text(text, tgt.arch, display)
         }
         Arch::Aarch64 => crate::aarch64::assemble_text(text, display),
-        Arch::Riscv64 => crate::riscv64::assemble_text(text, display),
+        Arch::Riscv64 => crate::riscv64::assemble_text_for(text, display, tgt),
     }
 }

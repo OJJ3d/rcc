@@ -11,11 +11,11 @@
 use crate::token::{CharKind, NumLit, SourceMap, Span, TokKind, Token};
 
 pub fn tokenize(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, false, false).run()
+    Lexer::new(src, file, map, false, false, false).run()
 }
 
-pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool, hash_comment: bool) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, assembly, hash_comment).run()
+pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool, hash_comment: bool, dollar_ident: bool) -> Result<Vec<Token>, String> {
+    Lexer::new(src, file, map, assembly, hash_comment, dollar_ident).run()
 }
 
 /// Parse a numeric literal body (already lexed raw text) into NumLit fields.
@@ -382,11 +382,12 @@ struct Lexer<'a> {
     pending_splice: bool,
     assembly: bool,
     hash_comment: bool,
+    dollar_ident: bool,
     line_directive: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(src: &str, file: u32, map: &'a SourceMap, assembly: bool, hash_comment: bool) -> Self {
+    fn new(src: &str, file: u32, map: &'a SourceMap, assembly: bool, hash_comment: bool, dollar_ident: bool) -> Self {
         let srcb = src.as_bytes();
         let mut b: Vec<u8> = Vec::with_capacity(srcb.len());
         let mut lines: Vec<u32> = Vec::with_capacity(srcb.len());
@@ -459,6 +460,7 @@ impl<'a> Lexer<'a> {
             pending_splice: false,
             assembly,
             hash_comment,
+            dollar_ident,
             line_directive: false,
         }
     }
@@ -852,7 +854,7 @@ impl<'a> Lexer<'a> {
                 first = false;
                 continue;
             }
-            if c.is_ascii_alphabetic() || c == b'_' || (c == b'$' && !self.assembly) || (!first && c.is_ascii_digit()) {
+            if c.is_ascii_alphabetic() || c == b'_' || (c == b'$' && (!self.assembly || self.dollar_ident)) || (!first && c.is_ascii_digit()) {
                 s.push(c as char);
                 self.pos += 1;
                 first = false;
@@ -1126,7 +1128,7 @@ impl<'a> Lexer<'a> {
                     Some(c)
                         if c.is_ascii_alphabetic()
                             || c == b'_'
-                            || (c == b'$' && !self.assembly)
+                            || (c == b'$' && (!self.assembly || self.dollar_ident))
                             || c >= 0x80
                             || (c == b'\\'
                                 && matches!(self.peek_at(1), Some(b'u') | Some(b'U'))) =>

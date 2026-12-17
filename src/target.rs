@@ -26,6 +26,8 @@ pub struct TargetInfo {
     pub model: DataModel,
     pub elf_machine: u16,
     pub va_flavor: VaFlavor,
+    /// RISC-V ELF e_flags float ABI: 0 = soft (lp64/lp64f), 2 = single, 4 = double.
+    pub riscv_float_abi: u8,
 }
 
 impl TargetInfo {
@@ -36,6 +38,7 @@ impl TargetInfo {
             model: DataModel::x86_64(),
             elf_machine: 62, // EM_X86_64
             va_flavor: VaFlavor::X8664SysV,
+            riscv_float_abi: 0,
         }
     }
     pub fn x86_16_linux() -> Self {
@@ -45,6 +48,7 @@ impl TargetInfo {
             model: DataModel::i686(),
             elf_machine: 3, // EM_386
             va_flavor: VaFlavor::I386,
+            riscv_float_abi: 0,
         }
     }
     pub fn i686_linux() -> Self {
@@ -54,6 +58,7 @@ impl TargetInfo {
             model: DataModel::i686(),
             elf_machine: 3, // EM_386
             va_flavor: VaFlavor::I386,
+            riscv_float_abi: 0,
         }
     }
     pub fn aarch64_linux() -> Self {
@@ -63,6 +68,7 @@ impl TargetInfo {
             model: DataModel::aarch64(),
             elf_machine: 183, // EM_AARCH64
             va_flavor: VaFlavor::Aapcs64,
+            riscv_float_abi: 0,
         }
     }
     pub fn riscv64_linux() -> Self {
@@ -72,6 +78,7 @@ impl TargetInfo {
             model: DataModel::riscv64(),
             elf_machine: 243, // EM_RISCV
             va_flavor: VaFlavor::Riscv,
+            riscv_float_abi: 4,
         }
     }
     pub fn from_triple(t: &str) -> Option<Self> {

@@ -13,6 +13,7 @@ use crate::target::TargetInfo;
 
 pub struct Program {
     text: String,
+    eflags: u32,
 }
 
 pub fn compile_module(
@@ -23,7 +24,7 @@ pub fn compile_module(
     opts: &CodeGenOpts,
 ) -> Result<Program, String> {
     let text = codegen::compile(ir, tgt, structs, model, opts)?;
-    Ok(Program { text })
+    Ok(Program { text, eflags: tgt.riscv_float_abi as u32 })
 }
 
 impl Program {
@@ -39,10 +40,14 @@ impl Program {
         _cu_name: &str,
         _file_names: &[String],
     ) -> Result<Vec<u8>, String> {
-        asm::assemble_text(&self.text, "<rcc-generated>")
+        asm::assemble_text_with_eflags(&self.text, "<rcc-generated>", self.eflags)
     }
 }
 
 pub fn assemble_text(text: &str, display: &str) -> Result<Vec<u8>, String> {
     asm::assemble_text(text, display)
+}
+
+pub fn assemble_text_for(text: &str, display: &str, tgt: &TargetInfo) -> Result<Vec<u8>, String> {
+    asm::assemble_text_with_eflags(text, display, tgt.riscv_float_abi as u32)
 }

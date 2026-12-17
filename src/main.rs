@@ -225,6 +225,7 @@ struct Driver {
     stack_protector: bool,
     no_red_zone: bool,
     no_sse: bool,
+    riscv_float_abi: u8,
     regparm: u8,
     stack_boundary: usize,
     char_signed: Option<bool>,
@@ -298,6 +299,7 @@ impl Driver {
             stack_protector: false,
             no_red_zone: false,
             no_sse: false,
+            riscv_float_abi: 4,
             regparm: 0,
             stack_boundary: 16,
             char_signed: None,
@@ -1174,6 +1176,13 @@ fn handle_m(
                     Ok(n) if n <= 3 => d.regparm = n,
                     _ => return Err(err_unrecognized(arg)),
                 }
+            } else if *pfx == "abi" && matches!(d.arch, Arch::Riscv64) {
+                d.riscv_float_abi = match v {
+                    "lp64" | "ilp32" => 0,
+                    "lp64f" | "ilp32f" => 2,
+                    "lp64d" | "ilp32d" => 4,
+                    _ => return Err(err_unrecognized(arg)),
+                };
             } else if *pfx == "preferred-stack-boundary" {
                 match v.parse::<u32>() {
                     Ok(n) if (2..=12).contains(&n) => d.stack_boundary = 1usize << n,
@@ -1210,6 +1219,18 @@ fn handle_m(
     }
     if name == "no-red-zone" {
         d.no_red_zone = true;
+        return Ok(());
+    }
+    if name == "soft-float" {
+        d.riscv_float_abi = 0;
+        d.no_sse = true;
+        return Ok(());
+    }
+    if name == "hard-float" {
+        if matches!(d.arch, Arch::Riscv64) {
+            d.riscv_float_abi = 4;
+        }
+        d.no_sse = false;
         return Ok(());
     }
     if name == "sse" || name == "sse2" {
@@ -2105,8 +2126,19 @@ fn build_predefined(d: &Driver, tgt: &TargetInfo) -> (Vec<(String, String)>, Vec
         Arch::Riscv64 => {
             mm(&mut v, "__riscv", "1");
             mm(&mut v, "__riscv_xlen", "64");
-            mm(&mut v, "__riscv_float_abi_double", "1");
-            mm(&mut v, "__riscv_flen", "64");
+            match tgt.riscv_float_abi {
+                0 => {
+                    mm(&mut v, "__riscv_float_abi_soft", "1");
+                }
+                2 => {
+                    mm(&mut v, "__riscv_float_abi_single", "1");
+                    mm(&mut v, "__riscv_flen", "32");
+                }
+                _ => {
+                    mm(&mut v, "__riscv_float_abi_double", "1");
+                    mm(&mut v, "__riscv_flen", "64");
+                }
+            }
             mm(&mut v, "__riscv_atomic", "1");
             mm(&mut v, "__riscv_mul", "1");
             mm(&mut v, "__riscv_div", "1");
@@ -2287,6 +2319,7 @@ fn build_preproc_opts_for(
         nostdinc: d.nostdinc,
         assembly: matches!(lang, Lang::Assembler | Lang::AssemblerCpp),
         hash_comment: tgt.arch != Arch::Aarch64,
+        dollar_ident: matches!(tgt.arch, Arch::Aarch64 | Arch::Riscv64),
         warnings_as_errors: d.werror,
         imacros,
         includes_first,
@@ -3647,6 +3680,9 @@ fn run() -> i32 {
         }
     };
     let mut tgt = target_from_arch(d.arch);
+    if tgt.arch == Arch::Riscv64 {
+        tgt.riscv_float_abi = d.riscv_float_abi;
+    }
     if let Some(cs) = d.char_signed {
         tgt.model.char_signed = cs;
     }

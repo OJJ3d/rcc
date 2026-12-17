@@ -6071,6 +6071,16 @@ impl<'a> Lowerer<'a> {
                 }
             }
             ExprKind::StrLit { bytes, .. } => IrConst::Bytes(bytes.clone()),
+            ExprKind::LabelAddr(name) => {
+                if !self.cur_fn_name.is_empty() {
+                    if !self.goto_labels.contains(name) {
+                        self.goto_labels.push(name.clone());
+                    }
+                    IrConst::BlockAddr(self.cur_fn_name.clone(), name.clone())
+                } else {
+                    IrConst::Zero
+                }
+            }
             ExprKind::Ident(name) => {
                 if let Some(ev) = self.enum_const(name) {
                     return match expected {
