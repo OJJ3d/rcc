@@ -1238,7 +1238,23 @@ impl<'a> Lowerer<'a> {
                 | 'i' | 'n'
             ));
             let wants_addr = has_mem && !has_other_class;
-            let v = if wants_addr && is_lvalue_kind(&inp.expr.kind) {
+            // Immediate constraints must reach codegen as a ConstInt: codegen
+            // extracts immediate text from the defining instruction, and a
+            // lowered arithmetic expression (e.g. jump-label key+1) otherwise
+            // loses its addend or prints 0.
+            let wants_imm = !c.contains('m')
+                && (c.contains('i')
+                    || c.contains('n')
+                    || c.chars().any(|ch| matches!(ch, 'I' | 'J' | 'K' | 'L' | 'M' | 'N')));
+            let v = if wants_imm {
+                if let Some(cv) = self.const_int_of(&inp.expr) {
+                    self.const_int(cv, self.type_of_expr(&inp.expr), span)
+                } else if wants_addr && is_lvalue_kind(&inp.expr.kind) {
+                    self.eval_lvalue(&inp.expr).addr
+                } else {
+                    self.eval_expr(&inp.expr).0
+                }
+            } else if wants_addr && is_lvalue_kind(&inp.expr.kind) {
                 self.eval_lvalue(&inp.expr).addr
             } else {
                 self.eval_expr(&inp.expr).0

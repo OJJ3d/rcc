@@ -42,6 +42,15 @@ fn value_ty<'a>(m: &'a IrModule, id: crate::ir::ValueId) -> Option<&'a Type> {
         .map(|i| &i.ty)
 }
 
+fn value_kind<'a>(m: &'a IrModule, id: crate::ir::ValueId) -> Option<&'a InstrKind> {
+    m.functions
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instrs.iter())
+        .find(|i| i.id == id)
+        .map(|i| &i.kind)
+}
+
 fn kinds(m: &IrModule) -> Vec<&InstrKind> {
     m.functions
         .iter()
@@ -304,6 +313,45 @@ fn inline_asm_memory_outputs_do_not_allocate_temp_copies() {
         }
         assert!(saw_asm && saw_output);
         assert_eq!(allocas, param_allocas, "memory output must not allocate a temp alloca");
+    }
+}
+
+#[test]
+fn inline_asm_immediate_constraints_fold_to_constint() {
+    for (model, arch) in [
+        (DataModel::x86_64(), Arch::X86_64),
+        (DataModel::aarch64(), Arch::Aarch64),
+        (DataModel::riscv64(), Arch::Riscv64),
+    ] {
+        let m = lower_src_arch(
+            "int f(int x) {\n\
+               int y;\n\
+               asm volatile(\"mov %0, %1\" : \"=r\"(y) : \"i\"(1 + 2), \"n\"(sizeof(long)), \"I\"(2 + 3));\n\
+               return y;\n\
+             }",
+            model,
+            arch,
+        );
+        let (n_out, inputs) = m.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .find_map(|i| match &i.kind {
+                InstrKind::InlineAsm { outputs, inputs, .. } => Some((outputs.len(), inputs.clone())),
+                _ => None,
+            })
+            .expect("inline asm");
+        let real = &inputs[n_out..];
+        assert_eq!(real.len(), 3, "expected three immediate inputs");
+        for (idx, expected) in [(0usize, 3i128), (1, model.long_size as i128), (2, 5i128)] {
+            let kind = value_kind(&m, real[idx].2).expect("immediate operand definition");
+            assert!(
+                matches!(kind, InstrKind::ConstInt(v) if *v == expected),
+                "constraint {:?} input {idx} was {:?}, expected ConstInt({expected})",
+                real[idx].0,
+                kind
+            );
+        }
     }
 }
 
