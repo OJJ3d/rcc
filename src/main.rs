@@ -2445,7 +2445,7 @@ fn process_c(
     };
     let want_pre_text = matches!(need, Need::PreprocessOnly) || d.save_temps;
     let pre_text = if want_pre_text {
-        Some(crate::preproc::tokens_to_source(&pres.tokens, &map, d.suppress_markers))
+        Some(crate::preproc::tokens_to_source(&pres.tokens, &map, d.suppress_markers, false))
     } else {
         None
     };
@@ -2551,11 +2551,12 @@ fn process_asm_cpp(
                 &pres.tokens,
                 &map,
                 d.suppress_markers,
+                true,
             ));
             Ok(out)
         }
         Need::Object => {
-            let as_text = crate::preproc::tokens_to_source(&pres.tokens, &map, true);
+            let as_text = crate::preproc::tokens_to_source(&pres.tokens, &map, true, true);
             out.object = Some(crate::backend::assemble_text(&as_text, tgt, display)?);
             Ok(out)
         }

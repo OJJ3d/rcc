@@ -97,7 +97,7 @@ pub fn preprocess_stdin(text: &str, map: &mut SourceMap, opts: &PreprocOpts) -> 
 
 /// Render tokens back to source text for -E. Emits linemarkers `# line "file" flags`
 /// on file/line changes (flags: 1 entering, 2 returning) unless suppress_markers (-P).
-pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: bool) -> String {
+pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: bool, assembly: bool) -> String {
     let mut out = String::new();
     let mut prev_file: Option<u32> = None;
     let mut prev_line: u32 = 0;
@@ -106,6 +106,7 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
     let mut prev_spell: Option<String> = None;
     for tok in tokens {
         if matches!(tok.kind, TokKind::Eof) { continue; }
+        let cur_spell = spell_mode(tok, assembly);
         let file = tok.span.file;
         let line = tok.span.line.max(1);
         let file_changed = prev_file.map(|f| f != file).unwrap_or(true);
@@ -134,9 +135,9 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
             }
             prev_file = Some(file);
             prev_line = line;
-            out.push_str(&spell(tok));
+            out.push_str(&cur_spell);
             at_line_start = false;
-            prev_spell = Some(spell(tok));
+            prev_spell = Some(cur_spell);
             continue;
         }
         // Join spliced logical lines, and lines continued after a comma
@@ -157,12 +158,11 @@ pub fn tokens_to_source(tokens: &[Token], map: &SourceMap, suppress_markers: boo
                     out.push('\n');
                 }
             }
-            out.push_str(&spell(tok));
+            out.push_str(&cur_spell);
             at_line_start = false;
-            prev_spell = Some(spell(tok));
+            prev_spell = Some(cur_spell);
             prev_line = line;
         } else {
-            let cur_spell = spell(tok);
             let needs_sep = match (&prev_spell, cur_spell.chars().next()) {
                 (Some(p), Some(c0)) => {
                     let plast = p.chars().last().unwrap_or(' ');
@@ -289,40 +289,92 @@ fn kind_prefix(kind: CharKind) -> &'static str {
     }
 }
 
+fn spell_string_lit(bytes: &[u8], kind: CharKind, preserve_asm_escapes: bool) -> String {
+    let mut s = String::from(kind_prefix(kind));
+    s.push('"');
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // GAS macro param refs inside quoted macro arguments
+        // (\reg, \nr, \@) must survive verbatim like gcc -E prints
+        // them: single backslash before a word char or '@'.
+        if preserve_asm_escapes && b == b'\\' && i + 1 < bytes.len() {
+            let n = bytes[i + 1];
+            if n.is_ascii_alphabetic() || n == b'_' || n == b'@' {
+                s.push('\\');
+                s.push(n as char);
+                i += 2;
+                continue;
+            }
+        }
+        escape_byte(b, &mut s);
+        i += 1;
+    }
+    s.push('"');
+    s
+}
+
 fn spell(tok: &Token) -> String {
+    spell_mode(tok, true)
+}
+
+fn spell_mode(tok: &Token, preserve_asm_escapes: bool) -> String {
     match &tok.kind {
         TokKind::Ident(s) => s.clone(),
         TokKind::Number(n) => n.raw.clone(),
         TokKind::CharLit { value, kind } => {
             format!("{}'{}'", kind_prefix(*kind), escape_char_value(*value))
         }
-        TokKind::StringLit { bytes, kind } => {
-            let mut s = String::from(kind_prefix(*kind));
-            s.push('"');
-            let mut i = 0;
-            while i < bytes.len() {
-                let b = bytes[i];
-                // GAS macro param refs inside quoted macro arguments
-                // (\reg, \nr, \@) must survive verbatim like gcc -E prints
-                // them: single backslash before a word char or '@'.
-                if b == b'\\' && i + 1 < bytes.len() {
-                    let n = bytes[i + 1];
-                    if n.is_ascii_alphabetic() || n == b'_' || n == b'@' {
-                        s.push('\\');
-                        s.push(n as char);
-                        i += 2;
-                        continue;
-                    }
-                }
-                escape_byte(b, &mut s);
-                i += 1;
-            }
-            s.push('"');
-            s
-        }
+        TokKind::StringLit { bytes, kind } => spell_string_lit(bytes, *kind, preserve_asm_escapes),
         TokKind::Punct(s) => s.clone(),
         TokKind::Eof => "<eof>".to_string(),
     }
+}
+
+/// Canonical C source spelling for a token as it appears inside a stringified
+/// string literal. Unlike `spell`, literal tokens use ordinary C escaping so
+/// decoding the surrounding string literal restores their spelling.
+fn spell_for_stringify(tok: &Token) -> String {
+    match &tok.kind {
+        TokKind::StringLit { bytes, kind } => spell_string_lit(bytes, *kind, false),
+        TokKind::CharLit { value, kind } => {
+            format!("{}'{}'", kind_prefix(*kind), escape_char_value(*value))
+        }
+        _ => spell(tok),
+    }
+}
+
+/// C stringification (#x): build the literal's source spelling (escaping
+/// backslashes and quotes only for string/char literal tokens), then decode
+/// it exactly like a C string literal. This makes `#x` on `\\sreg` produce a
+/// string containing one backslash, as GCC does.
+fn stringify_itoks(itoks: &[ITok]) -> Vec<u8> {
+    let toks: Vec<&Token> = itoks.iter().filter(|t| !t.marker).map(|t| &t.tok).collect();
+    let mut content = String::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if i > 0 && (tok.has_space || tok.at_beg) {
+            content.push(' ');
+        }
+        let sp = spell_for_stringify(tok);
+        if matches!(tok.kind, TokKind::StringLit { .. } | TokKind::CharLit { .. }) {
+            for ch in sp.chars() {
+                if ch == '\\' || ch == '"' {
+                    content.push('\\');
+                }
+                content.push(ch);
+            }
+        } else {
+            content.push_str(&sp);
+        }
+    }
+    let src = format!("\"{}\"", content);
+    let lexed = tokenize_lenient(&src, 0, &SourceMap::new());
+    if let Some(tok) = lexed.first() {
+        if let TokKind::StringLit { bytes, .. } = &tok.kind {
+            return bytes.clone();
+        }
+    }
+    content.into_bytes()
 }
 
 fn spell_token_slice(toks: &[Token]) -> String {
@@ -1599,13 +1651,18 @@ impl Preproc {
                     let is_var = def.variadic.as_deref() == Some(pname.as_str());
                     let is_param = params.contains(&pname);
                     if is_var || is_param {
-                        let text = if is_var {
-                            var_raw.iter().map(|a| spelling_of_itoks(a)).collect::<Vec<_>>().join(", ")
+                        let bytes = if is_var {
+                            let mut out = Vec::new();
+                            for (idx, a) in var_raw.iter().enumerate() {
+                                if idx > 0 { out.extend_from_slice(b", "); }
+                                out.extend_from_slice(&stringify_itoks(a));
+                            }
+                            out
                         } else {
-                            spelling_of_itoks(&pos_raw.get(&pname).cloned().unwrap_or_default())
+                            stringify_itoks(&pos_raw.get(&pname).cloned().unwrap_or_default())
                         };
                         let tok = Token::new(
-                            TokKind::StringLit { bytes: text.into_bytes(), kind: CharKind::Plain },
+                            TokKind::StringLit { bytes, kind: CharKind::Plain },
                             inv_span, false, bt.has_space);
                         subst.push(ITok { tok, hides: base_hides.clone(), marker: false, var_marker: false });
                         i += 2;
@@ -2427,11 +2484,6 @@ fn tokens_to_itoks(toks: &[Token], frame: &FrameState) -> Vec<ITok> {
 fn header_from_itoks(itoks: &[ITok]) -> Option<(bool, String)> {
     let toks: Vec<Token> = itoks.iter().filter(|t| !t.marker).map(|t| t.tok.clone()).collect();
     header_from_token_slice(&toks)
-}
-
-fn spelling_of_itoks(itoks: &[ITok]) -> String {
-    let toks: Vec<Token> = itoks.iter().filter(|t| !t.marker).map(|t| t.tok.clone()).collect();
-    spell_token_slice(&toks)
 }
 
 fn join_variadic(args: &[Vec<ITok>], span: Span) -> Vec<ITok> {

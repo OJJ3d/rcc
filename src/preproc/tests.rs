@@ -107,6 +107,33 @@ fn include_angle_uses_search_dir_and_records_file() {
 }
 
 #[test]
+fn stringify_decodes_backslashes_like_c_string_literals() {
+    let src = "#define S1(x) #x\n\
+               #define S(x) S1(x)\n\
+               const char *a = S((\\\\sreg));\n\
+               const char *b = S(\"\\\\n\");\n\
+               const char *c = S('\\n');\n";
+    let mut map = SourceMap::new();
+    let r = preprocess_stdin(src, &mut map, &PreprocOpts::default()).expect("preprocess");
+    let strings: Vec<Vec<u8>> = r
+        .tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TokKind::StringLit { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(strings.len(), 3, "strings: {:?}", strings);
+    assert_eq!(strings[0], br#"(\sreg)"#);
+    assert_eq!(strings[1], br#""\\n""#);
+    assert_eq!(strings[2], br#"'\n'"#);
+
+    // C -E output prints the literal with C escaping, matching gcc -E.
+    let out = tokens_to_source(&r.tokens, &map, true, false);
+    assert!(out.contains(r#"const char *a = "(\\sreg)";"#), "C -E must escape the backslash: {}", out);
+}
+
+#[test]
 fn predefined_macros_and_line_directive_affect_expansion() {
     let mut opts = PreprocOpts::default();
     opts.predefined.push(("FOO".to_string(), "41".to_string()));
