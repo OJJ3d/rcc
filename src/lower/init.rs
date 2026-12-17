@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+enum ConstVal {
+    Int(i128),
+    Addr(String, i64),
+}
+
 impl<'a> Lowerer<'a> {
     // ---------- runtime initializer stores ----------
 
@@ -933,6 +939,84 @@ impl<'a> Lowerer<'a> {
         IrConst::Struct(vec![re, im])
     }
 
+    /// Evaluate a static-initializer expression as an integer constant or an
+    /// address constant (symbol + byte offset). Extends `const_int_of` with
+    /// address-constant truthiness/comparisons needed to fold static
+    /// ternaries such as `(fn == (fn_t)0) ? fn : fn`.
+    fn const_val(&mut self, e: &Expr) -> Option<ConstVal> {
+        if let Some(v) = self.const_int_of(e) {
+            return Some(ConstVal::Int(v));
+        }
+        match &e.kind {
+            ExprKind::Cast { expr, .. } => self.const_val(expr),
+            ExprKind::Ident(name) => {
+                let ty = self.type_of_expr(e);
+                let decays = matches!(ty.kind, TypeKind::Func { .. } | TypeKind::Array { .. })
+                    || self.symbols.get(name).map(|s| s.is_func).unwrap_or(false);
+                if decays {
+                    self.addr_const(e).map(|(s, o)| ConstVal::Addr(s, o))
+                } else {
+                    None
+                }
+            }
+            ExprKind::StrLit { .. } | ExprKind::CompoundLit { .. } => {
+                self.addr_const(e).map(|(s, o)| ConstVal::Addr(s, o))
+            }
+            ExprKind::Unary { op: UnOp::Addr, .. } | ExprKind::Unary { op: UnOp::Deref, .. } => {
+                self.addr_const(e).map(|(s, o)| ConstVal::Addr(s, o))
+            }
+            ExprKind::Unary { op: UnOp::Not, expr } => {
+                let b = self.const_bool(expr)?;
+                Some(ConstVal::Int(if b { 0 } else { 1 }))
+            }
+            ExprKind::Unary { .. } => None,
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinOp::Eq | BinOp::Ne => {
+                    let l = self.const_val(lhs)?;
+                    let r = self.const_val(rhs)?;
+                    let eq = match (&l, &r) {
+                        (ConstVal::Int(a), ConstVal::Int(b)) => a == b,
+                        (ConstVal::Addr(s1, o1), ConstVal::Addr(s2, o2)) => s1 == s2 && o1 == o2,
+                        (ConstVal::Addr(..), ConstVal::Int(0)) | (ConstVal::Int(0), ConstVal::Addr(..)) => false,
+                        _ => return None,
+                    };
+                    let result = if matches!(op, BinOp::Eq) { eq } else { !eq };
+                    Some(ConstVal::Int(result as i128))
+                }
+                BinOp::LogAnd | BinOp::LogOr => {
+                    let l = self.const_bool(lhs)?;
+                    if matches!(op, BinOp::LogAnd) && !l {
+                        return Some(ConstVal::Int(0));
+                    }
+                    if matches!(op, BinOp::LogOr) && l {
+                        return Some(ConstVal::Int(1));
+                    }
+                    let r = self.const_bool(rhs)?;
+                    Some(ConstVal::Int(r as i128))
+                }
+                BinOp::Add | BinOp::Sub => self.addr_const(e).map(|(s, o)| ConstVal::Addr(s, o)),
+                _ => None,
+            },
+            ExprKind::Ternary { cond, then_e, else_e, .. } => {
+                let c = self.const_bool(cond)?;
+                self.const_val(if c { then_e } else { else_e })
+            }
+            ExprKind::Comma { rhs, .. } => self.const_val(rhs),
+            ExprKind::Generic { controlling, assoc, fallback } => {
+                let chosen = self.generic_chosen_expr(controlling, assoc, fallback).clone();
+                self.const_val(&chosen)
+            }
+            _ => None,
+        }
+    }
+
+    fn const_bool(&mut self, e: &Expr) -> Option<bool> {
+        match self.const_val(e)? {
+            ConstVal::Int(v) => Some(v != 0),
+            ConstVal::Addr(..) => Some(true),
+        }
+    }
+
     pub(super) fn const_eval_expr(&mut self, e: &Expr, expected: Option<&Type>) -> IrConst {
         // Constant complex arithmetic (static initializers).
         if let Some(elem) = self.complex_elem(&self.type_of_expr(e)) {
@@ -1014,9 +1098,22 @@ impl<'a> Lowerer<'a> {
             },
             ExprKind::CompoundLit { ty, init } => self.init_to_const(ty, init),
             ExprKind::Ternary { cond, then_e, else_e, .. } => {
-                if let Some(c) = self.const_int_of(cond) {
-                    let chosen = if c != 0 { then_e } else { else_e };
+                if let Some(c) = self.const_bool(cond) {
+                    let chosen = if c { then_e } else { else_e };
                     return self.const_eval_expr(chosen, expected);
+                }
+                IrConst::Zero
+            }
+            ExprKind::Unary { op: UnOp::Not, expr } => {
+                if let Some(b) = self.const_bool(expr) {
+                    let v = if b { 0 } else { 1 };
+                    if expected.map(|t| t.is_float()).unwrap_or(false) {
+                        return IrConst::Float(v as f64);
+                    }
+                    return match expected {
+                        Some(et) => IrConst::Int(self.trunc_to(v, et)),
+                        None => IrConst::Int(v),
+                    };
                 }
                 IrConst::Zero
             }
@@ -1065,6 +1162,18 @@ impl<'a> Lowerer<'a> {
                                 }
                             }
                         }
+                    }
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::LogAnd | BinOp::LogOr) {
+                    if let Some(b) = self.const_bool(e) {
+                        let v = if b { 1 } else { 0 };
+                        if expected.map(|t| t.is_float()).unwrap_or(false) {
+                            return IrConst::Float(v as f64);
+                        }
+                        return match expected {
+                            Some(et) => IrConst::Int(self.trunc_to(v, et)),
+                            None => IrConst::Int(v),
+                        };
                     }
                 }
                 // Float-typed expressions must fold as floats, never via the

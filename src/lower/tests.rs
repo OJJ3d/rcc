@@ -823,3 +823,53 @@ fn duplicate_local_labels_in_statement_expressions_stay_distinct() {
         .collect();
     assert_eq!(labels.len(), 2, "expected two distinct local-label blocks, got {labels:?}");
 }
+
+#[test]
+fn address_constant_ternary_and_comparisons_fold_in_static_inits() {
+    let m = lower_src(
+        "typedef int (*fn_t)(void *, void *);\n\
+         extern int foo(void *, void *);\n\
+         struct S { const void *data; };\n\
+         static const void *p_direct __attribute__((used)) = (void *)foo;\n\
+         static const void *p_ternary_void __attribute__((used)) = ((void *)foo == (void *)0) ? (void *)0 : (void *)foo;\n\
+         static const void *p_ternary_fn __attribute__((used)) = (foo == (fn_t)0) ? (void *)0 : (void *)foo;\n\
+         static const void *p_ternary_true __attribute__((used)) = (1 ? (void *)foo : (void *)0);\n\
+         static const void *p_ternary_false __attribute__((used)) = (0 ? (void *)0 : (void *)foo);\n\
+         static struct S s __attribute__((used)) = { .data = (foo == (fn_t)0) ? (void *)0 : (void *)foo };\n\
+         static int eq_null __attribute__((used)) = ((void *)foo == (void *)0);\n\
+         static int ne_null __attribute__((used)) = (foo != (fn_t)0);\n\
+         static int truth __attribute__((used)) = (foo ? 1 : 2);\n\
+         static int not_addr __attribute__((used)) = !foo;\n\
+         void local_static(void) {\n\
+           static const void *p __attribute__((used)) = ((void *)foo == (void *)0) ? (void *)0 : (void *)foo;\n\
+         }\n\
+         int foo(void *a, void *b) { return 0; }\n",
+        false,
+    );
+    let init_of = |name: &str| -> IrConst {
+        m.globals
+            .iter()
+            .find(|g| g.name == name)
+            .unwrap_or_else(|| panic!("missing global {name}"))
+            .init
+            .clone()
+            .unwrap_or_else(|| panic!("missing init for {name}"))
+    };
+    for name in ["p_direct", "p_ternary_void", "p_ternary_fn", "p_ternary_true", "p_ternary_false"] {
+        assert_eq!(init_of(name), IrConst::Global("foo".to_string(), 0), "{name} should resolve to foo");
+    }
+    match init_of("s") {
+        IrConst::Struct(vals) => assert_eq!(vals[0], IrConst::Global("foo".to_string(), 0)),
+        other => panic!("expected struct init for s, got {other:?}"),
+    }
+    assert_eq!(init_of("eq_null"), IrConst::Int(0));
+    assert_eq!(init_of("ne_null"), IrConst::Int(1));
+    assert_eq!(init_of("truth"), IrConst::Int(1));
+    assert_eq!(init_of("not_addr"), IrConst::Int(0));
+    let local = m
+        .globals
+        .iter()
+        .find(|g| g.name.starts_with("p."))
+        .unwrap_or_else(|| panic!("missing local static p; globals={:?}", m.globals.iter().map(|g| &g.name).collect::<Vec<_>>()));
+    assert_eq!(local.init, Some(IrConst::Global("foo".to_string(), 0)));
+}
