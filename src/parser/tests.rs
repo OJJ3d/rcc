@@ -1,7 +1,7 @@
 use super::*;
 use crate::ast::{
-    const_eval_int, ArrayLen, AttrArg, BinOp, Designator, ExtDecl, Initializer, StmtKind, TranslationUnit,
-    TypeKind,
+    const_eval_int, ArrayLen, AttrArg, BinOp, Decl, Designator, ExtDecl, Initializer, Stmt, StmtKind,
+    TranslationUnit, TypeKind,
 };
 use crate::preproc::{preprocess_stdin, PreprocOpts};
 use crate::target::Arch;
@@ -536,6 +536,78 @@ _Static_assert(__is_signed(({ unsigned int v = 1; v; })) == 0, "stmt expr unsign
         other => panic!("expected scalar initializer, got {:?}", other),
     };
     assert_eq!(const_eval_int(expr, &|_| None, &|_| None, &tu3.structs, &model), Some(1));
+}
+
+fn body_decls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Decl>) {
+    for s in stmts {
+        match &s.kind {
+            StmtKind::Decl(d) => out.push(d),
+            StmtKind::Compound(items) => body_decls(items, out),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn auto_type_infers_initializer_type_with_decay() {
+    let tu = parse_src(
+        "struct S { int a; };\n\
+         const int ci = 1;\n\
+         int arr[4];\n\
+         int fn(int);\n\
+         int f(void) {\n\
+           __auto_type a = arr;\n\
+           __auto_type b = fn;\n\
+           __auto_type c = 1u;\n\
+           __auto_type d = (char)1;\n\
+           __auto_type e = \"hi\";\n\
+           __auto_type g = (struct S){1};\n\
+           __auto_type k = ci;\n\
+           return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let fd = func(&tu, "f");
+    let mut decls = Vec::new();
+    body_decls(fd.body.as_ref().expect("body"), &mut decls);
+    let find = |name: &str| decls.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("missing {}", name));
+
+    assert!(
+        matches!(&find("a").ty.kind, TypeKind::Pointer(inner) if matches!(inner.kind, TypeKind::Int { bits: 32, signed: true, .. })),
+        "array did not decay to pointer: {:?}",
+        find("a").ty.kind
+    );
+    match &find("b").ty.kind {
+        TypeKind::Pointer(inner) => match &inner.kind {
+            TypeKind::Func { ret, params, variadic } => {
+                assert!(matches!(ret.kind, TypeKind::Int { bits: 32, signed: true, .. }));
+                assert_eq!(params.len(), 1);
+                assert!(!variadic);
+            }
+            other => panic!("function did not decay to pointer-to-function: {:?}", other),
+        },
+        other => panic!("expected pointer for __auto_type b = fn, got {:?}", other),
+    }
+    assert!(matches!(find("c").ty.kind, TypeKind::Int { bits: 32, signed: false, .. }));
+    assert!(matches!(find("d").ty.kind, TypeKind::Int { bits: 8, signed: true, .. }));
+    assert!(matches!(&find("e").ty.kind, TypeKind::Pointer(inner) if matches!(inner.kind, TypeKind::Int { bits: 8, .. })));
+    assert!(matches!(find("g").ty.kind, TypeKind::Struct(_)));
+    assert!(find("k").ty.quals.is_const, "lvalue qualifier should be retained");
+
+    let cleanup = parse_src(
+        "void *f(void *q) { void **p = &q; return ({ __auto_type __ptr = &(p); __auto_type __val = *__ptr; *__ptr = 0; __val; }); }",
+    );
+    assert!(cleanup.is_ok(), "cleanup.h __auto_type pattern should parse: {:?}", cleanup.err());
+
+    for bad in [
+        "void f(void) { __auto_type a = 1, b = 2; }",
+        "void f(void) { __auto_type a; }",
+        "void f(void) { __auto_type *p = 0; }",
+        "void f(void) { __auto_type a = { 1 }; }",
+        "typedef __auto_type T = 1;",
+    ] {
+        assert!(parse_src(bad).is_err(), "expected error for: {}", bad);
+    }
 }
 
 #[test]

@@ -43,9 +43,10 @@ struct DeclSpec {
     align_override: Option<usize>,
     has_type: bool,
     complex: bool,
+    auto_type: bool,
 }
 impl DeclSpec {
-    fn new() -> Self { Self { base: None, storage: None, quals: Quals::default(), attrs: Vec::new(), align_override: None, has_type: false, complex: false } }
+    fn new() -> Self { Self { base: None, storage: None, quals: Quals::default(), attrs: Vec::new(), align_override: None, has_type: false, complex: false, auto_type: false } }
     fn base_or_int(&self) -> Type { self.base.clone().unwrap_or_else(|| Type::int(32, true)) }
 }
 
@@ -298,7 +299,7 @@ impl<'a> Parser<'a> {
     }
 
     fn is_type_start_ident(&self, s: &str) -> bool {
-        matches!(s, "void"|"char"|"short"|"int"|"long"|"float"|"double"|"signed"|"unsigned"|"_Bool"|"bool"|
+        matches!(s, "void"|"char"|"short"|"int"|"long"|"float"|"double"|"signed"|"unsigned"|"_Bool"|"bool"|"__auto_type"|
             "struct"|"union"|"enum"|"typeof"|"__typeof__"|"__typeof"|"_Atomic"|"__builtin_va_list"|
             "__int128"|"__signed__"|"__signed"|"_Complex"|"__complex__"|"__complex"|"_Imaginary"|"__imaginary__"|"__imaginary"|"__float128"|
             "_Float16"|"_Float32"|"_Float64"|"_Float32x"|"_Float64x"|"_Float128"|"_Float128x"|"__bf16"|"_BFloat16"|
@@ -664,6 +665,7 @@ impl<'a> Parser<'a> {
             if complete_type
                 && !matches!(name.as_str(),
                     "signed" | "__signed__" | "__signed" | "unsigned" | "short" | "int" | "long" | "char" | "float" | "double" | "void"
+                    | "__auto_type"
                     | "__attribute__" | "__attribute" | "const" | "__const__" | "__const"
                     | "volatile" | "__volatile__" | "__volatile" | "restrict" | "__restrict__" | "__restrict"
                     | "_Atomic" | "inline" | "__inline__" | "__inline" | "__forceinline"
@@ -746,6 +748,16 @@ impl<'a> Parser<'a> {
                         ds.base = Some(ty); standalone = true; ds.has_type = true;
                         continue;
                     } else { ds.quals.is_atomic = true; self.bump(); continue; }
+                }
+                "__auto_type" => {
+                    if ds.has_type || ds.base.is_some() || ds.complex {
+                        return Err(self.err("invalid __auto_type declaration"));
+                    }
+                    ds.auto_type = true;
+                    ds.has_type = true;
+                    standalone = true;
+                    self.bump();
+                    continue;
                 }
                 "void" => { float_ = false; seen_basic = true; ds.has_type = true; self.bump();
                     // mark void via special flag: reuse double_/float_ false and int_ false; encode below
@@ -1832,6 +1844,12 @@ impl<'a> Parser<'a> {
                 Some(n) => n.clone(),
                 None => return Err(self.err("expected declarator name")),
             };
+            if ds.auto_type && !cur.wraps.is_empty() {
+                return Err(self.err("__auto_type requires a plain identifier as declarator"));
+            }
+            if ds.auto_type && ds.storage == Some(Storage::Typedef) {
+                return Err(self.err("__auto_type cannot be used with typedef"));
+            }
             let mut attrs: Vec<Attr> = Vec::new();
             attrs.extend(ds.attrs.iter().cloned());
             attrs.extend(cur.attrs.iter().cloned());
@@ -1868,13 +1886,28 @@ impl<'a> Parser<'a> {
                     is_func: true, param_names,
                 });
             } else {
-                self.register_var(&name, ty.clone());
+                if !ds.auto_type {
+                    self.register_var(&name, ty.clone());
+                }
                 let mut init: Option<Initializer> = None;
                 if self.eat_punct("=") {
-                    let ini = self.parse_initializer(Some(ty.clone()))?;
+                    let expected = if ds.auto_type { None } else { Some(ty.clone()) };
+                    let ini = self.parse_initializer(expected)?;
+                    if ds.auto_type {
+                        match &ini {
+                            Initializer::Expr(e) => {
+                                let old_align = ty.align_override;
+                                ty = self.expr_type(e).decay();
+                                if old_align.is_some() { ty.align_override = old_align; }
+                            }
+                            _ => return Err(self.err("__auto_type requires an expression initializer")),
+                        }
+                    }
                     ty = self.adjust_array_ty(&ty, &ini);
                     self.register_var(&name, ty.clone());
                     init = Some(ini);
+                } else if ds.auto_type {
+                    return Err(self.err("__auto_type requires an initialized data declaration"));
                 }
                 let (post_attrs, post_asm) = self.parse_trailing()?;
                 attrs.extend(post_attrs);
@@ -1884,6 +1917,9 @@ impl<'a> Parser<'a> {
                     decl: Decl { name, ty, init, storage, asm_name, attrs, span },
                     is_func: false, param_names: Vec::new(),
                 });
+            }
+            if ds.auto_type && self.is_punct(",") {
+                return Err(self.err("__auto_type may only be used with a single declarator"));
             }
             if self.eat_punct(",") {
                 cur = self.parse_declarator(true)?;
@@ -1952,6 +1988,9 @@ impl<'a> Parser<'a> {
         }
         let ds = self.parse_declspecs()?;
         if self.eat_punct(";") {
+            if ds.auto_type {
+                return Err(self.err("__auto_type requires an initialized data declaration"));
+            }
             // Type-only declaration: emit a marker so VLA struct sizes are
             // captured at the definition point during lowering.
             let ty = ds.base_or_int();
