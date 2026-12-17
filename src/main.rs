@@ -162,6 +162,9 @@ struct Input {
     kind: InputKind,
     lang: Lang,
     stdin: bool,
+    /// `--whole-archive` was active when this input was seen: all archive
+    /// members are linked as if they were object files.
+    whole_archive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +265,8 @@ struct Driver {
     sysroot: Option<String>,
     undef_system: bool,
     parse_static_pref: bool,
+    whole_archive: bool,
+    rpaths: Vec<String>,
     function_sections: bool,
     data_sections: bool,
 }
@@ -336,6 +341,8 @@ impl Driver {
             sysroot: None,
             undef_system: false,
             parse_static_pref: false,
+            whole_archive: false,
+            rpaths: Vec::new(),
             function_sections: false,
             data_sections: false,
         }
@@ -745,6 +752,7 @@ fn classify_input(display: &str, stdin: bool, cur_lang: Lang) -> Input {
         kind,
         lang,
         stdin,
+        whole_archive: false,
     }
 }
 
@@ -1262,6 +1270,7 @@ fn apply_linker_pair(d: &mut Driver, kind: &str, val: &str) {
         "-e" | "--entry" => d.entry = val.to_string(),
         "-soname" | "--soname" => d.soname = Some(val.to_string()),
         "-u" | "--undefined" => d.undefined_syms.push(val.to_string()),
+        "-rpath" | "--rpath" => d.rpaths.push(val.to_string()),
         _ => {}
     }
 }
@@ -1297,6 +1306,10 @@ fn apply_linker_token(d: &mut Driver, tok: &str) {
         d.parse_static_pref = true;
     } else if tok == "-Bdynamic" {
         d.parse_static_pref = false;
+    } else if tok == "--whole-archive" || tok == "-whole-archive" {
+        d.whole_archive = true;
+    } else if tok == "--no-whole-archive" || tok == "-no-whole-archive" {
+        d.whole_archive = false;
     } else if tok == "--no-undefined" || tok == "--no-allow-shlib-undefined" {
     } else if let Some(v) = tok.strip_prefix("-u") {
         if !v.is_empty() && !tok.starts_with("--") {
@@ -1306,6 +1319,8 @@ fn apply_linker_token(d: &mut Driver, tok: &str) {
         d.entry = tok[2..].to_string();
     } else if tok.starts_with("-z") {
     } else if tok.starts_with("--out-implib") {
+    } else if let Some(v) = tok.strip_prefix("--rpath=").or_else(|| tok.strip_prefix("-rpath=")) {
+        d.rpaths.push(v.to_string());
     } else if tok.starts_with("--rpath") || tok.starts_with("-rpath") {
     } else if tok.starts_with("--") {
     } else {
@@ -1334,7 +1349,9 @@ fn apply_wl_list(d: &mut Driver, toks: Vec<String>) {
 fn add_input(d: &mut Driver, arg: &str, cur_lang: Lang) {
     let stdin = arg == "-";
     let display = if stdin { "<stdin>".to_string() } else { arg.to_string() };
-    d.inputs.push(classify_input(&display, stdin, cur_lang));
+    let mut input = classify_input(&display, stdin, cur_lang);
+    input.whole_archive = d.whole_archive;
+    d.inputs.push(input);
 }
 
 fn parse_args(args: &[String], arch0: Arch) -> Result<Driver, String> {
@@ -3423,7 +3440,18 @@ fn do_link(d: &Driver, tgt: &TargetInfo, compiled: &[Option<Vec<u8>>]) -> Result
             }
             InputKind::Archive => {
                 let ab = read_bytes(&input.display)?;
-                archives.push(thin_archive_to_regular(&input.display, ab)?);
+                let reg = thin_archive_to_regular(&input.display, ab)?;
+                if input.whole_archive {
+                    for member in crate::elf::parse_ar(&reg)? {
+                        let mn = member.name.trim_end_matches('/');
+                        if mn.is_empty() || mn == "/" || mn == "//" { continue; }
+                        if let Ok(ef) = crate::elf::parse_elf(&member.data) {
+                            if ef.ty == 1 { objects.push(member.data); }
+                        }
+                    }
+                } else {
+                    archives.push(reg);
+                }
             }
             InputKind::Shared => {
                 let res = resolve_candidate_file(Path::new(&input.display), &input.display, 0)?;
@@ -3434,7 +3462,18 @@ fn do_link(d: &Driver, tgt: &TargetInfo, compiled: &[Option<Vec<u8>>]) -> Result
                 match classify_unknown_bytes(&bytes) {
                     Some("object") => objects.push(bytes),
                     Some("archive") => {
-                        archives.push(thin_archive_to_regular(&input.display, bytes)?);
+                        let reg = thin_archive_to_regular(&input.display, bytes)?;
+                        if input.whole_archive {
+                            for member in crate::elf::parse_ar(&reg)? {
+                                let mn = member.name.trim_end_matches('/');
+                                if mn.is_empty() || mn == "/" || mn == "//" { continue; }
+                                if let Ok(ef) = crate::elf::parse_elf(&member.data) {
+                                    if ef.ty == 1 { objects.push(member.data); }
+                                }
+                            }
+                        } else {
+                            archives.push(reg);
+                        }
                     }
                     Some("shared") => {
                         shared.push(bytes);
@@ -3522,6 +3561,7 @@ fn do_link(d: &Driver, tgt: &TargetInfo, compiled: &[Option<Vec<u8>>]) -> Result
         gc_sections: d.gc_sections,
         image_base: None,
         needed: needed.clone(),
+        rpath: d.rpaths.clone(),
     };
     log_step(d, "rcc: collect2 (invoking linker)");
     let bytes = call_catching("linking", || {

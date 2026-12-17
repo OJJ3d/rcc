@@ -289,6 +289,9 @@ impl Linker {
         for &off in &self.needed_offsets {
             tags.push((1, off as u64));
         }
+        if let Some(off) = self.rpath_off {
+            tags.push((15, off as u64)); // DT_RPATH
+        }
         tags.push((4, self.sec_addr(SecKind::Hash)));
         tags.push((5, self.sec_addr(SecKind::Dynstr)));
         tags.push((6, self.sec_addr(SecKind::Dynsym)));
@@ -453,6 +456,20 @@ impl Linker {
 
         // Phdrs.
         let mut phdrs: Vec<SegDesc> = Vec::new();
+        if self.dynamic_out {
+            let ehsize = if self.is64 { 64u64 } else { 52 };
+            let phentsize = if self.is64 { 56u64 } else { 32 };
+            let phsz = self.phnum * phentsize;
+            phdrs.push(SegDesc {
+                ty: PT_PHDR,
+                flags: 4,
+                offset: ehsize,
+                vaddr: self.bias_out + ehsize,
+                filesz: phsz,
+                memsz: phsz,
+                align: if self.is64 { 8 } else { 4 },
+            });
+        }
         if self.dynamic_out && !self.shared_out {
             if let Some(i) = self.kind_index(SecKind::Interp) {
                 let s = &self.out_secs[i];

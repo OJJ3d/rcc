@@ -129,6 +129,9 @@ impl Linker {
         let (has_dyn, has_plt, textrel) = self.tag_plan();
         let mut n = 0usize;
         n += self.needed_names.len();
+        if self.rpath_off.is_some() {
+            n += 1; // DT_RPATH
+        }
         n += 6; // HASH STRTAB SYMTAB STRSZ SYMENT + NULL
         // init/fini/array tags: presence by section name.
         for nm in [".init", ".fini"] {
@@ -188,6 +191,10 @@ impl Linker {
             offs.push(o);
         }
         self.needed_offsets = offs;
+        if !self.rpath.is_empty() {
+            let joined = self.rpath.join(":");
+            self.rpath_off = Some(self.dynstr.add(&joined));
+        }
 
         let need_gotplt = !self.plt_entries.is_empty() || self.got_table_ref || self.need_got_base;
         // i386 absolute PLT0 fields need RELATIVE relocs.
@@ -361,6 +368,9 @@ impl Linker {
 
     pub(super) fn compute_phnum(&self) -> u64 {
         let mut n: u64 = 0;
+        if self.dynamic_out {
+            n += 1; // PT_PHDR (headers are mapped by the first R load)
+        }
         if self.dynamic_out && !self.shared_out {
             n += 1; // PT_INTERP
         }

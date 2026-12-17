@@ -312,7 +312,7 @@ impl<'a> FnGen<'a> {
                     self.emit("mov", 8, vec![mem_seg(0x64, 40), Operand::Reg(Reg::R11)]);
                     self.emit("cmp", 8, vec![Operand::Reg(Reg::R11), Operand::Reg(Reg::R10)]);
                     self.jcc("je", &ok);
-                    self.emit("call", 0, vec![Operand::Sym("__stack_chk_fail".to_string(), 0, RelocHint::PcRel)]);
+                    self.emit("call", 0, vec![Operand::Sym("__stack_chk_fail".to_string(), 0, RelocHint::Plt)]);
                     self.items.push(AsmItem::Label(ok));
                 } else {
                     self.emit("push", 4, vec![Operand::Reg(Reg::RAX)]);
@@ -323,7 +323,7 @@ impl<'a> FnGen<'a> {
                     self.emit("pop", 4, vec![Operand::Reg(Reg::RDX)]);
                     self.emit("pop", 4, vec![Operand::Reg(Reg::RAX)]);
                     self.jcc("je", &ok);
-                    self.emit("call", 0, vec![Operand::Sym("__stack_chk_fail".to_string(), 0, RelocHint::PcRel)]);
+                    self.emit("call", 0, vec![Operand::Sym("__stack_chk_fail".to_string(), 0, RelocHint::Plt)]);
                     self.items.push(AsmItem::Label(ok));
                 }
             }

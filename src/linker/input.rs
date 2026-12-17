@@ -167,6 +167,8 @@ impl Linker {
             text_rel: false,
             needed_names: Vec::new(),
             needed_offsets: Vec::new(),
+            rpath: opts.rpath.clone(),
+            rpath_off: None,
         };
         lk.pull_archives(&arch_members);
         if lk.objs.is_empty() {
@@ -700,6 +702,21 @@ impl Linker {
                     out.data.extend_from_slice(&data);
                     self.sec_map.insert((oid, sec), (out_idx, chunk));
                     continue;
+                }
+                let mut flags = flags;
+                // Read-only data whose initializer holds absolute pointers
+                // needs dynamic relocations applied at load time. Promote it
+                // to a writable segment (equivalent to ld's .data.rel.ro
+                // placement for const objects that GCC emits there) so the
+                // dynamic loader can patch it in PIE/shared outputs.
+                let needs_runtime_patch = flags & SHF_EXECINSTR == 0
+                    && flags & SHF_WRITE == 0
+                    && self.objs[oid].ef.relocs.iter().any(|r| {
+                        map_sec(self.objs[oid].bias, self.objs[oid].ef.sections.len(), r.section) == Some(sec)
+                            && matches!(r.ty, 1 | 10 | 11 | 16 | 17 | 18 | 24 | 36 | 37 | 38)
+                    });
+                if needs_runtime_patch {
+                    flags |= SHF_WRITE;
                 }
                 let group = if is_tls {
                     Group::Rw

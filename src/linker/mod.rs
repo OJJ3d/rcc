@@ -70,6 +70,7 @@ const SHF_GROUP: u64 = 0x200;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PT_TLS_: u32 = 7;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 
@@ -131,11 +132,13 @@ pub struct LinkOpts {
     /// DT_NEEDED entries in order (sonames/paths as given on command line) and the
     /// corresponding shared-object byte inputs are passed via `shared_libs`.
     pub needed: Vec<String>,
+    /// Directories for DT_RPATH (joined with ':'), from -rpath/-Wl,-rpath.
+    pub rpath: Vec<String>,
 }
 
 impl Default for LinkOpts {
     fn default() -> Self {
-        Self { entry: "_start".to_string(), shared: false, pie: false, strip: false, gc_sections: false, image_base: None, needed: Vec::new() }
+        Self { entry: "_start".to_string(), shared: false, pie: false, strip: false, gc_sections: false, image_base: None, needed: Vec::new(), rpath: Vec::new() }
     }
 }
 
@@ -638,6 +641,8 @@ struct Linker {
     text_rel: bool,
     needed_names: Vec<String>,
     needed_offsets: Vec<u32>,
+    rpath: Vec<String>,
+    rpath_off: Option<u32>,
 }
 
 
