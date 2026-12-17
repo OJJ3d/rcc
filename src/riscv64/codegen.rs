@@ -2140,16 +2140,22 @@ impl<'a> FnGen<'a> {
             Terminator::Ret(v) => {
                 self.emit_return(*v)?;
                 self.w("\tld ra, -8(s0)");
+                // Load saved caller s0 into scratch BEFORE restoring sp.
+                // The saved s0 slot (s0 - 16) lies below the restored entry_sp
+                // (s0 + va_size); an interrupt between restoring sp and loading
+                // s0 would push pt_regs over that slot (PT_CAUSE at entry_sp-16
+                // for a timer interrupt = 0x8000000000000005), corrupting s0.
+                self.w("\tld t0, -16(s0)");
                 // s0 = entry_sp - va_size, so entry_sp = s0 + va_size.
                 if self.va_size == 0 {
                     self.w("\tmv sp, s0");
                 } else if self.va_size <= 2047 {
                     self.w(&format!("\taddi sp, s0, {}", self.va_size));
                 } else {
-                    self.w(&format!("\tli t0, {}", self.va_size));
-                    self.w("\tadd sp, s0, t0");
+                    self.w(&format!("\tli t1, {}", self.va_size));
+                    self.w("\tadd sp, s0, t1");
                 }
-                self.w("\tld s0, -16(s0)");
+                self.w("\tmv s0, t0");
                 self.w("\tret");
             }
             Terminator::Unreachable => {
