@@ -2047,9 +2047,18 @@ impl Asm {
     // -- finalize ----------------------------------------------------------
 
     fn assemble(mut self) -> Result<ObjectFile, String> {
+        let timing = std::env::var_os("RCC_A64_TIMING").is_some();
+        let mut tp = std::time::Instant::now();
+        let mut lap = |name: &str, tp: &mut std::time::Instant| {
+            if timing {
+                eprintln!("[a64 timing]   {}: {:?}", name, tp.elapsed());
+            }
+            *tp = std::time::Instant::now();
+        };
         // flush all literal pools
         self.flush_lits()?;
         self.merge_subsections()?;
+        lap("flush+merge", &mut tp);
 
         // Evaluate `.set`/`.equ` equations that referenced forward labels.
         let equs = std::mem::take(&mut self.equs);
@@ -2062,6 +2071,7 @@ impl Asm {
                 return Err(self.err(format!(".set {} expression is not resolvable", sym)));
             }
         }
+        lap("equs", &mut tp);
 
         // Evaluate deferred data expressions: either write constant bytes or
         // queue a data relocation.
@@ -2092,6 +2102,7 @@ impl Asm {
             }
         }
         self.pending.extend(data_relocs);
+        lap("deferred", &mut tp);
         self.unresolved_refs = self.collect_refs();
 
         // Evaluate .size expressions.
@@ -2107,9 +2118,11 @@ impl Asm {
                 }
             }
         }
+        lap("sizes", &mut tp);
 
         // We need symbol indices, which depend on labels/syms; build symbol table first.
         let symtab = self.build_symtab();
+        lap("symtab", &mut tp);
 
         // Resolve pending instruction fixups: patch locals, emit relocs for the rest.
         let pendings = std::mem::take(&mut self.pending);
@@ -2117,6 +2130,7 @@ impl Asm {
         for p in pendings {
             self.resolve_pending(&p, &symtab, &mut relocs)?;
         }
+        lap("resolve_pending", &mut tp);
 
         // Build output sections.
         let mut sections: Vec<ObjSection> = Vec::new();
@@ -2127,6 +2141,7 @@ impl Asm {
                 sections.push(ObjSection::progbits(&s.name, s.flags, s.align.max(1), s.data.clone()));
             }
         }
+        lap("sections", &mut tp);
         Ok(ObjectFile {
             sections,
             symbols: symtab.symbols,
@@ -2736,11 +2751,13 @@ impl Asm {
                     i += 1;
                 }
             }
-            let can_fold = if lbls.len() >= 2 {
-                let first = lbls[0].1;
-                lbls.iter().all(|(_, s)| *s == first)
-            } else {
-                lbls.len() == 1 && has_dot
+            let can_fold = match lbls.len() {
+                0 => false,
+                1 => has_dot && lbls[0].1 == sec,
+                _ => {
+                    let first = lbls[0].1;
+                    lbls.iter().all(|(_, s)| *s == first) && (!has_dot || first == sec)
+                }
             };
             if can_fold {
                 if let Ok(Some(v)) = self.eval_expr_abs(&rw, sec, dot) {
@@ -3509,6 +3526,7 @@ impl Asm {}
 // ---------------------------------------------------------------------------
 
 pub fn assemble_text_to_object(text: &str, display: &str) -> Result<ObjectFile, String> {
+    let _t_lines = std::time::Instant::now();
     let mut a = Asm::new(display);
     let mut in_block = false;
     let lines: Vec<&str> = text.lines().collect();
@@ -3575,12 +3593,32 @@ pub fn assemble_text_to_object(text: &str, display: &str) -> Result<ObjectFile, 
     // snapshot pending refs for symbol discovery
     let refs = a.collect_refs();
     a.unresolved_refs = refs;
-    a.assemble()
+    let _t_fin = std::time::Instant::now();
+    let res = a.assemble();
+    if std::env::var_os("RCC_A64_TIMING").is_some() {
+        eprintln!(
+            "[a64 timing] lines={} process_lines={:?} finalize={:?}",
+            lines.len(),
+            _t_lines.elapsed(),
+            _t_fin.elapsed()
+        );
+    }
+    res
 }
 
 pub fn assemble_text(text: &str, display: &str) -> Result<Vec<u8>, String> {
+    let _t = std::time::Instant::now();
     let obj = assemble_text_to_object(text, display)?;
-    Ok(crate::elf::write_object(&obj, 183, true))
+    let t2 = std::time::Instant::now();
+    let bytes = crate::elf::write_object(&obj, 183, true);
+    if std::env::var_os("RCC_A64_TIMING").is_some() {
+        eprintln!(
+            "[a64 timing] assemble_text total={:?} write_object={:?}",
+            _t.elapsed(),
+            t2.elapsed()
+        );
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -3727,6 +3765,30 @@ mod tests {
         let tbss = f.sections.iter().find(|s| s.name == ".tbss").unwrap();
         assert!(tbss.flags & SHF_TLS != 0);
         assert_eq!(tbss.ty, SHT_NOBITS);
+    }
+
+    #[test]
+    fn cross_section_dot_difference_emits_prel32() {
+        let f = assemble(
+            r#"
+            .section .init.text,"ax"
+            .type foo, %function
+            .space 8
+            foo:
+                ret
+            .size foo, .-foo
+            .section .initcallearly.init,"a"
+            .long foo - .
+            .previous
+            "#,
+        );
+        let r = f.relocs.iter().find(|r| r.ty == 261).expect("PREL32 reloc");
+        let foo = sym(&f, "foo");
+        assert_eq!(foo.value, 8);
+        assert_eq!(f.symbols[r.sym].shndx, foo.shndx);
+        assert_eq!(r.addend, 8);
+        let s = f.sections.iter().find(|s| s.name == ".initcallearly.init").unwrap();
+        assert_eq!(s.data, vec![0, 0, 0, 0]);
     }
 
     #[test]

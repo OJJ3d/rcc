@@ -28,7 +28,11 @@ pub fn compile_module(
     model: &DataModel,
     opts: &CodeGenOpts,
 ) -> Result<Program, String> {
+    let _t = std::time::Instant::now();
     let text = codegen::compile(ir, tgt, structs, model, opts)?;
+    if std::env::var_os("RCC_A64_TIMING").is_some() {
+        eprintln!("[a64 timing] codegen: {:?}", _t.elapsed());
+    }
     Ok(Program { text })
 }
 

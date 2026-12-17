@@ -4,7 +4,7 @@
 //! resolved with edge trampolines and a per-block staging area so parallel
 //! copies are preserved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::{ArrayLen, BinOp, DataModel, StructTable, Type, TypeKind, UnOp};
 use crate::codegen::CodeGenOpts;
@@ -13,6 +13,16 @@ use crate::ir::{
     IrGlobal, IrModule, Terminator, ValueId,
 };
 use crate::target::TargetInfo;
+
+/// The shared driver currently drops `-mgeneral-regs-only` for AArch64, so
+/// detect it from the process arguments as well as `CodeGenOpts::no_sse`.
+/// Kernel C is compiled with this flag; FP/SIMD is disabled at EL1, so saving
+/// q0-q7 in variadic prologues would trap (EC=0x07).
+fn general_regs_only() -> bool {
+    use std::sync::OnceLock;
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::args_os().any(|a| a == "-mgeneral-regs-only"))
+}
 
 pub fn compile(
     ir: &IrModule,
@@ -31,19 +41,39 @@ pub fn compile(
     // Emit only reachable static inline functions (GCC never emits unused
     // header inlines; some contain asm "i" constraints that are only valid
     // after inlining at constant call sites).
+    fn seed_fn(
+        name: &str,
+        fn_indices: &HashMap<&str, Vec<usize>>,
+        keep_fn: &mut HashSet<usize>,
+        work: &mut Vec<usize>,
+    ) {
+        if let Some(indices) = fn_indices.get(name) {
+            for &idx in indices {
+                if keep_fn.insert(idx) {
+                    work.push(idx);
+                }
+            }
+        }
+    }
+    let mut fn_indices: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, f) in ir.functions.iter().enumerate() {
+        fn_indices.entry(f.name.as_str()).or_default().push(idx);
+    }
     let mut keep_fn: HashSet<usize> = HashSet::new();
-    let mut work: Vec<String> = Vec::new();
+    let mut work: Vec<usize> = Vec::new();
     for (idx, f) in ir.functions.iter().enumerate() {
         let is_static_inline = f.is_static && f.is_inline;
         if !is_static_inline || f.used || f.weak {
-            keep_fn.insert(idx);
-            work.push(f.name.clone());
+            if keep_fn.insert(idx) {
+                work.push(idx);
+            }
         }
     }
     // Globals may take the address of static inline functions.
     fn collect_const_refs(c: &IrConst, out: &mut Vec<String>) {
         match c {
             IrConst::Global(n, _) => out.push(n.clone()),
+            IrConst::BlockAddr(f, _) => out.push(f.clone()),
             IrConst::Array(v) | IrConst::Struct(v) => {
                 for e in v {
                     collect_const_refs(e, out);
@@ -52,32 +82,45 @@ pub fn compile(
             _ => {}
         }
     }
+    let mut global_refs: Vec<String> = Vec::new();
     for g in &ir.globals {
         if let Some(init) = &g.init {
-            collect_const_refs(init, &mut work);
+            collect_const_refs(init, &mut global_refs);
         }
         if let Some(a) = &g.alias {
-            work.push(a.clone());
+            global_refs.push(a.clone());
         }
+    }
+    for name in &global_refs {
+        seed_fn(name, &fn_indices, &mut keep_fn, &mut work);
     }
     // Also keep functions named in raw top-asms conservatively? Names only
     // matter if symbol exists; skip unknown.
-    while let Some(name) = work.pop() {
-        if let Some((idx, f)) = ir.functions.iter().enumerate().find(|(_, f)| f.name == name) {
-            if keep_fn.insert(idx) {
-                for b in &f.blocks {
-                    for ins in &b.instrs {
-                        if let InstrKind::ConstGlobal(n, _) = &ins.kind {
-                            if !n.starts_with('@') {
-                                work.push(n.clone());
+    let fn_names: Vec<&str> = ir.functions.iter().map(|f| f.name.as_str()).collect();
+    while let Some(idx) = work.pop() {
+        let f = &ir.functions[idx];
+        let mut refs: Vec<String> = Vec::new();
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                match &ins.kind {
+                    InstrKind::ConstGlobal(n, _) if !n.starts_with('@') => refs.push(n.clone()),
+                    InstrKind::ConstBlockAddr(n, _) => refs.push(n.clone()),
+                    InstrKind::InlineAsm { template, .. } => {
+                        for cand in &fn_names {
+                            if template.contains(*cand) {
+                                refs.push((*cand).to_string());
                             }
                         }
                     }
-                }
-                if let Some(a) = &f.alias {
-                    work.push(a.clone());
+                    _ => {}
                 }
             }
+        }
+        if let Some(a) = &f.alias {
+            refs.push(a.clone());
+        }
+        for r in &refs {
+            seed_fn(r, &fn_indices, &mut keep_fn, &mut work);
         }
     }
     // Emit kept functions in original order, preserving function indices for
@@ -597,21 +640,66 @@ impl<'a> FnGen<'a> {
         let ctx = self.ctx;
         let mut cursor: u64 = 0;
 
-        // Allocate slots for params and instruction results.
-        let mut ids: Vec<(u32, Type, bool)> = Vec::new();
-        for (i, p) in self.func.params.iter().enumerate() {
-            ids.push((i as u32, p.ty.clone(), false));
+        // Allocate slots for params and instruction results. Values that fit
+        // an 8-byte home are colored by liveness so non-overlapping
+        // temporaries share stack slots; without this, large functions get
+        // tens-of-KB frames and overflow the 16 KiB kernel stacks.
+        let func = self.func;
+        let blocks = &func.blocks;
+        let entry_idx = blocks.iter().position(|b| b.id.0 == 0).unwrap_or(0);
+        let mut ids: Vec<(u32, Type)> = Vec::new();
+        let mut def_block_of: HashMap<u32, usize> = HashMap::new();
+        let mut entry_defs: HashSet<u32> = HashSet::new();
+        for (i, p) in func.params.iter().enumerate() {
+            ids.push((i as u32, p.ty.clone()));
+            def_block_of.insert(i as u32, entry_idx);
+            entry_defs.insert(i as u32);
         }
-        for b in &self.func.blocks {
+        for (bi, b) in blocks.iter().enumerate() {
             for ins in &b.instrs {
-                ids.push((ins.id.0, ins.ty.clone(), true));
+                ids.push((ins.id.0, ins.ty.clone()));
+                if matches!(ins.kind, InstrKind::Alloca { count: None }) {
+                    // Static allocas are materialized by the prologue.
+                    def_block_of.insert(ins.id.0, entry_idx);
+                    entry_defs.insert(ins.id.0);
+                } else {
+                    def_block_of.insert(ins.id.0, bi);
+                }
             }
         }
-        for (id, ty, _is_instr) in &ids {
+        let mut extra_uses: HashMap<u32, Vec<ValueId>> = HashMap::new();
+        for (&(iid, _), ptr) in &self.asm_mem_addr {
+            extra_uses.entry(iid).or_default().push(*ptr);
+        }
+        let mut colorable: Vec<u32> = Vec::new();
+        let mut noncolorable: Vec<(u32, u64, u64)> = Vec::new();
+        for (id, ty) in &ids {
             let sz = slot_size_for(ty, ctx.model, ctx.structs);
             let al = slot_align_for(ty, ctx.model, ctx.structs);
+            if sz == 8 && al <= 8 && def_block_of.contains_key(id) {
+                colorable.push(*id);
+            } else {
+                noncolorable.push((*id, sz, al));
+            }
+        }
+        let colors = color_value_homes(
+            blocks,
+            &colorable,
+            &def_block_of,
+            &extra_uses,
+            &entry_defs,
+            entry_idx,
+        );
+        if !colorable.is_empty() {
+            let num_colors = colors.iter().copied().max().unwrap_or(0) + 1;
+            let base = self.alloc_obj(&mut cursor, (num_colors * 8) as u64, 8);
+            for (i, &vid) in colorable.iter().enumerate() {
+                self.value_disp.insert(vid, base + (colors[i] * 8) as i64);
+            }
+        }
+        for (id, sz, al) in noncolorable {
             let d = self.alloc_obj(&mut cursor, sz, al);
-            self.value_disp.insert(*id, d);
+            self.value_disp.insert(id, d);
         }
         // Static allocas.
         for b in &self.func.blocks {
@@ -1105,13 +1193,15 @@ impl<'a> FnGen<'a> {
                     16 * i
                 ));
             }
-            for i in 0..4 {
-                self.line(&format!(
-                    "stp q{}, q{}, [x16, #{}]",
-                    2 * i,
-                    2 * i + 1,
-                    64 + 32 * i
-                ));
+            if !(self.ctx.opts.no_sse || general_regs_only()) {
+                for i in 0..4 {
+                    self.line(&format!(
+                        "stp q{}, q{}, [x16, #{}]",
+                        2 * i,
+                        2 * i + 1,
+                        64 + 32 * i
+                    ));
+                }
             }
         }
         if let Some(hdisp) = self.hidden_disp {
@@ -1691,7 +1781,10 @@ impl<'a> FnGen<'a> {
                 AtomicOrder::AcqRel | AtomicOrder::SeqCst => self.line("dmb ish"),
             },
             InstrKind::InlineAsm { template, outputs, inputs, clobbers, volatile_, targets } => {
-                if template.trim().is_empty() && targets.is_empty() {
+                // Empty-template asm can still have output operands (e.g. the
+                // `asm("" : "=r"(p) : "0"(q))` tied-register idiom used by
+                // __percpu / this_cpu_read); only skip pure barriers.
+                if template.trim().is_empty() && targets.is_empty() && outputs.is_empty() {
                     return Ok(());
                 }
                 let _ = volatile_;
@@ -2423,22 +2516,26 @@ impl<'a> FnGen<'a> {
                 Loc::Stack(off, _sz) => {
                     let ty = &arg_tys[i];
                     let arg = args[i];
+                    // Keep the outgoing stack address in x17: load_raw_x and
+                    // emit_slot_addr use x16 as an address scratch register,
+                    // which would clobber an x16-based destination address
+                    // before the store/memcpy (e.g. 9th+ call arguments).
                     if off == 0 {
-                        self.line("mov x16, sp");
+                        self.line("mov x17, sp");
                     } else if off <= 4095 {
-                        self.line(&format!("add x16, sp, #{}", off));
+                        self.line(&format!("add x17, sp, #{}", off));
                     } else {
-                        self.emit_mov_imm("x16", off as u64);
-                        self.line("add x16, sp, x16");
+                        self.emit_mov_imm("x17", off as u64);
+                        self.line("add x17, sp, x17");
                     }
                     if is_agg(ty) || is_wide_int(ty, self.ctx.structs) {
                         let sz = type_size(ty, self.ctx.model, self.ctx.structs) as u64;
                         let sdisp = self.disp_of(arg)?;
                         self.emit_slot_addr("x10", sdisp);
-                        self.emit_memcpy_const("x16", "x10", sz);
+                        self.emit_memcpy_const("x17", "x10", sz);
                     } else {
                         self.load_raw_x(arg, "x9")?;
-                        self.emit_store_mem("x16", ty, "x9")?;
+                        self.emit_store_mem("x17", ty, "x9")?;
                     }
                 }
                 Loc::RefStack(off) => {
@@ -3658,6 +3755,429 @@ impl<'a> FnGen<'a> {
         self.store_raw_x(id, "x15")?;
         Ok(())
     }
+}
+
+fn push_instr_operands(k: &InstrKind, out: &mut Vec<ValueId>) {
+    match k {
+        InstrKind::ConstInt(_)
+        | InstrKind::ConstFloat(_)
+        | InstrKind::ConstGlobal(..)
+        | InstrKind::ConstReg(_)
+        | InstrKind::ConstBlockAddr(..)
+        | InstrKind::Undef
+        | InstrKind::Phi { .. }
+        | InstrKind::Fence { .. } => {}
+        InstrKind::BinOp(_, a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        InstrKind::UnOp(_, a) | InstrKind::Cast(_, a) => out.push(*a),
+        InstrKind::Load { ptr } => out.push(*ptr),
+        InstrKind::Store { ptr, val } => {
+            out.push(*ptr);
+            out.push(*val);
+        }
+        InstrKind::PtrAdd(a, b) => {
+            out.push(*a);
+            out.push(*b);
+        }
+        InstrKind::Call { callee, args, sizes, chain, .. } => {
+            out.push(*callee);
+            out.extend(args.iter().copied());
+            for s in sizes {
+                if let Some(v) = s {
+                    out.push(*v);
+                }
+            }
+            if let Some(c) = chain {
+                out.push(*c);
+            }
+        }
+        InstrKind::Alloca { count } => {
+            if let Some(c) = count {
+                out.push(*c);
+            }
+        }
+        InstrKind::Select { cond, a, b } => {
+            out.push(*cond);
+            out.push(*a);
+            out.push(*b);
+        }
+        InstrKind::VaStart { ap, .. } | InstrKind::VaEnd { ap } => out.push(*ap),
+        InstrKind::VaCopy { dst, src } => {
+            out.push(*dst);
+            out.push(*src);
+        }
+        InstrKind::VaArg { ap, size } => {
+            out.push(*ap);
+            if let Some(s) = size {
+                out.push(*s);
+            }
+        }
+        InstrKind::AggCopyFromValue { dst, src, size } => {
+            out.push(*dst);
+            out.push(*src);
+            if let Some(s) = size {
+                out.push(*s);
+            }
+        }
+        InstrKind::SaveRsp { slot } | InstrKind::RestoreRsp { slot } => out.push(*slot),
+        InstrKind::AtomicLoad { ptr, .. } => out.push(*ptr),
+        InstrKind::AtomicStore { ptr, val, .. } | InstrKind::AtomicRmw { ptr, val, .. } => {
+            out.push(*ptr);
+            out.push(*val);
+        }
+        InstrKind::AtomicCmpXchg { ptr, expected_ptr, new_val, .. } => {
+            out.push(*ptr);
+            out.push(*expected_ptr);
+            out.push(*new_val);
+        }
+        InstrKind::InlineAsm { inputs, .. } => {
+            for (_, _, v) in inputs {
+                out.push(*v);
+            }
+        }
+    }
+}
+
+fn push_term_operands(t: &Terminator, out: &mut Vec<ValueId>) {
+    match t {
+        Terminator::Br(_) | Terminator::Unreachable => {}
+        Terminator::CondBr { cond, .. } => out.push(*cond),
+        Terminator::Switch { val, .. } => out.push(*val),
+        Terminator::Ret(v) => {
+            if let Some(v) = v {
+                out.push(*v);
+            }
+        }
+    }
+}
+
+#[inline]
+fn bs_set(s: &mut [u64], i: usize) {
+    s[i >> 6] |= 1u64 << (i & 63);
+}
+
+#[inline]
+fn bs_clear(s: &mut [u64], i: usize) {
+    s[i >> 6] &= !(1u64 << (i & 63));
+}
+
+fn add_interference(adj: &mut [Vec<u64>], a: usize, live: &[u64], n: usize) {
+    for (aw, lw) in adj[a].iter_mut().zip(live.iter()) {
+        *aw |= *lw;
+    }
+    adj[a][a >> 6] &= !(1u64 << (a & 63));
+    for (w, lw) in live.iter().enumerate() {
+        let mut bits = *lw;
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let b = (w << 6) + bit;
+            if b < n && b != a {
+                adj[b][a >> 6] |= 1u64 << (a & 63);
+            }
+        }
+    }
+}
+
+/// Assign home-slot colors so values whose live ranges overlap get distinct
+/// 8-byte stack slots. Returns one color index per `colorable` value.
+fn color_value_homes(
+    blocks: &[Block],
+    colorable: &[u32],
+    def_block_of: &HashMap<u32, usize>,
+    extra_uses: &HashMap<u32, Vec<ValueId>>,
+    entry_defs: &HashSet<u32>,
+    entry_idx: usize,
+) -> Vec<usize> {
+    let n = colorable.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let w = (n + 63) / 64;
+    let vid_to_idx: HashMap<u32, usize> =
+        colorable.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let bcnt = blocks.len();
+    let bidx: HashMap<BlockId, usize> =
+        blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+
+    let mut edge_uses: HashMap<BlockId, Vec<ValueId>> = HashMap::new();
+    for s in blocks {
+        for ins in &s.instrs {
+            if let InstrKind::Phi { incoming } = &ins.kind {
+                for (v, pred) in incoming {
+                    edge_uses.entry(*pred).or_default().push(*v);
+                }
+            }
+        }
+    }
+
+    let mut use_mask = vec![vec![0u64; w]; bcnt];
+    let mut def_mask = vec![vec![0u64; w]; bcnt];
+    let mut term_uses = vec![vec![0u64; w]; bcnt];
+    for (bi, b) in blocks.iter().enumerate() {
+        let mut defs = vec![0u64; w];
+        let mut uses = vec![0u64; w];
+        let mut terms = vec![0u64; w];
+        if bi == entry_idx {
+            for id in entry_defs {
+                if let Some(&di) = vid_to_idx.get(id) {
+                    bs_set(&mut defs, di);
+                }
+            }
+        }
+        for ins in &b.instrs {
+            if matches!(ins.kind, InstrKind::Phi { .. }) {
+                if let Some(&di) = vid_to_idx.get(&ins.id.0) {
+                    bs_set(&mut defs, di);
+                }
+                continue;
+            }
+            if matches!(ins.kind, InstrKind::Alloca { count: None }) {
+                continue;
+            }
+            let mut ops: Vec<ValueId> = Vec::new();
+            push_instr_operands(&ins.kind, &mut ops);
+            if let Some(ex) = extra_uses.get(&ins.id.0) {
+                ops.extend(ex.iter().copied());
+            }
+            for u in ops {
+                if let Some(&ui) = vid_to_idx.get(&u.0) {
+                    if def_block_of.get(&u.0) != Some(&bi) {
+                        bs_set(&mut uses, ui);
+                    }
+                }
+            }
+            if let Some(&di) = vid_to_idx.get(&ins.id.0) {
+                bs_set(&mut defs, di);
+            }
+        }
+        let mut ops: Vec<ValueId> = Vec::new();
+        push_term_operands(&b.term, &mut ops);
+        if let Some(ex) = edge_uses.get(&b.id) {
+            ops.extend(ex.iter().copied());
+        }
+        for u in ops {
+            if let Some(&ui) = vid_to_idx.get(&u.0) {
+                bs_set(&mut terms, ui);
+                if def_block_of.get(&u.0) != Some(&bi) {
+                    bs_set(&mut uses, ui);
+                }
+            }
+        }
+        use_mask[bi] = uses;
+        def_mask[bi] = defs;
+        term_uses[bi] = terms;
+    }
+
+    // CFG successors, including asm-goto target edges.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); bcnt];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); bcnt];
+    for (bi, b) in blocks.iter().enumerate() {
+        let mut targets: Vec<BlockId> = Vec::new();
+        match &b.term {
+            Terminator::Br(t) => targets.push(*t),
+            Terminator::CondBr { t, f, .. } => {
+                targets.push(*t);
+                targets.push(*f);
+            }
+            Terminator::Switch { default, cases, .. } => {
+                for (_, t) in cases {
+                    targets.push(*t);
+                }
+                targets.push(*default);
+            }
+            Terminator::Ret(_) | Terminator::Unreachable => {}
+        }
+        for ins in &b.instrs {
+            if let InstrKind::InlineAsm { targets: tgts, .. } = &ins.kind {
+                for (_, t) in tgts {
+                    targets.push(*t);
+                }
+            }
+        }
+        for t in targets {
+            if let Some(&si) = bidx.get(&t) {
+                if !succs[bi].contains(&si) {
+                    succs[bi].push(si);
+                    preds[si].push(bi);
+                }
+            }
+        }
+    }
+
+    // Backward liveness over the CFG.
+    let mut live_in = vec![vec![0u64; w]; bcnt];
+    let mut live_out = vec![vec![0u64; w]; bcnt];
+    let mut in_q = vec![false; bcnt];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    for bi in 0..bcnt {
+        q.push_back(bi);
+        in_q[bi] = true;
+    }
+    while let Some(bi) = q.pop_front() {
+        in_q[bi] = false;
+        let mut out = term_uses[bi].clone();
+        for &si in &succs[bi] {
+            for k in 0..w {
+                out[k] |= live_in[si][k];
+            }
+        }
+        let mut inn = vec![0u64; w];
+        for k in 0..w {
+            inn[k] = use_mask[bi][k] | (out[k] & !def_mask[bi][k]);
+        }
+        live_out[bi] = out;
+        if inn != live_in[bi] {
+            live_in[bi] = inn;
+            for &pi in &preds[bi] {
+                if !in_q[pi] {
+                    in_q[pi] = true;
+                    q.push_back(pi);
+                }
+            }
+        }
+    }
+
+    let mut adj = vec![vec![0u64; w]; n];
+
+    for (bi, b) in blocks.iter().enumerate() {
+        let mut live = live_out[bi].clone();
+        for ins in b.instrs.iter().rev() {
+            if matches!(ins.kind, InstrKind::Phi { .. })
+                || matches!(ins.kind, InstrKind::Alloca { count: None })
+            {
+                continue;
+            }
+            let mut ops: Vec<ValueId> = Vec::new();
+            push_instr_operands(&ins.kind, &mut ops);
+            if let Some(ex) = extra_uses.get(&ins.id.0) {
+                ops.extend(ex.iter().copied());
+            }
+            // Add operand uses before recording interference so a result never
+            // aliases an operand of the same instruction (conservative).
+            for u in &ops {
+                if let Some(&ui) = vid_to_idx.get(&u.0) {
+                    bs_set(&mut live, ui);
+                }
+            }
+            if let Some(&di) = vid_to_idx.get(&ins.id.0) {
+                bs_clear(&mut live, di);
+                add_interference(&mut adj, di, &live, n);
+            }
+        }
+        // Phi results are defined at block entry; they conflict with values
+        // live at entry and with each other.
+        let mut phi_idxs: Vec<usize> = Vec::new();
+        for ins in &b.instrs {
+            if matches!(ins.kind, InstrKind::Phi { .. }) {
+                if let Some(&pi) = vid_to_idx.get(&ins.id.0) {
+                    phi_idxs.push(pi);
+                }
+            }
+        }
+        for &pi in &phi_idxs {
+            add_interference(&mut adj, pi, &live, n);
+            bs_clear(&mut live, pi);
+        }
+        for i in 0..phi_idxs.len() {
+            for j in (i + 1)..phi_idxs.len() {
+                let (a, bb) = (phi_idxs[i], phi_idxs[j]);
+                adj[a][bb >> 6] |= 1u64 << (bb & 63);
+                adj[bb][a >> 6] |= 1u64 << (a & 63);
+            }
+        }
+        if bi == entry_idx {
+            let mut entry_idxs: Vec<usize> = Vec::new();
+            for id in entry_defs {
+                if let Some(&pi) = vid_to_idx.get(id) {
+                    entry_idxs.push(pi);
+                }
+            }
+            for &pi in &entry_idxs {
+                add_interference(&mut adj, pi, &live, n);
+                bs_clear(&mut live, pi);
+            }
+            for &pi in &entry_idxs {
+                add_interference(&mut adj, pi, &live_in[bi], n);
+            }
+            for i in 0..entry_idxs.len() {
+                for j in (i + 1)..entry_idxs.len() {
+                    let (a, bb) = (entry_idxs[i], entry_idxs[j]);
+                    adj[a][bb >> 6] |= 1u64 << (bb & 63);
+                    adj[bb][a >> 6] |= 1u64 << (a & 63);
+                }
+            }
+        }
+    }
+
+    // Values co-live at a block entry interfere pairwise.
+    for bi in 0..bcnt {
+        if live_in[bi].iter().all(|&x| x == 0) {
+            continue;
+        }
+        for k in 0..w {
+            let mut bits = live_in[bi][k];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let a = (k << 6) + bit;
+                if a >= n {
+                    continue;
+                }
+                for (aw, lw) in adj[a].iter_mut().zip(live_in[bi].iter()) {
+                    *aw |= *lw;
+                }
+            }
+        }
+    }
+    for a in 0..n {
+        adj[a][a >> 6] &= !(1u64 << (a & 63));
+    }
+
+    // Deterministic greedy coloring (descending degree, ties by index).
+    let mut deg = vec![0usize; n];
+    for v in 0..n {
+        deg[v] = adj[v].iter().map(|x| x.count_ones() as usize).sum();
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| deg[b].cmp(&deg[a]).then(a.cmp(&b)));
+    let mut color = vec![usize::MAX; n];
+    let mut used: Vec<u32> = vec![0; 16];
+    for (stamp0, &v) in order.iter().enumerate() {
+        let mark = (stamp0 as u32).wrapping_add(1);
+        for k in 0..w {
+            let mut bits = adj[v][k];
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let u = (k << 6) + bit;
+                if u >= n {
+                    continue;
+                }
+                let c = color[u];
+                if c != usize::MAX {
+                    if c >= used.len() {
+                        used.resize(c + 1, 0);
+                    }
+                    used[c] = mark;
+                }
+            }
+        }
+        let mut c = 0usize;
+        loop {
+            if c >= used.len() {
+                used.push(0);
+            }
+            if used[c] != mark {
+                break;
+            }
+            c += 1;
+        }
+        color[v] = c;
+    }
+    color
 }
 
 fn count_value_uses(func: &IrFunction) -> HashMap<u32, u32> {
