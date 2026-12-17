@@ -375,6 +375,24 @@ fn generic_function_designator_call_lowers_without_recursion() {
 }
 
 #[test]
+fn array_aggregate_compound_literal_init_is_inlined() {
+    let m = lower_src(
+        "struct S { int a; int b; };\n\
+         struct S arr[2] = { (struct S){1, 2}, (struct S){3, 4} };\n",
+        false,
+    );
+    let arr = m.globals.iter().find(|g| g.name == "arr").expect("arr global");
+    match arr.init.as_ref().expect("arr init") {
+        IrConst::Array(elems) => {
+            assert_eq!(elems.len(), 2);
+            assert_eq!(elems[0], IrConst::Struct(vec![IrConst::Int(1), IrConst::Int(2)]));
+            assert_eq!(elems[1], IrConst::Struct(vec![IrConst::Int(3), IrConst::Int(4)]));
+        }
+        other => panic!("expected inline array of struct constants, got {:?}", other),
+    }
+}
+
+#[test]
 fn returning_calls_and_unreachable_builtin_preserved() {
     let ir = compile_opt_noreturn(
         "int helper(int x);\n\

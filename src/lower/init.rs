@@ -1312,6 +1312,19 @@ impl<'a> Lowerer<'a> {
                             elide_elem = None;
                             elide_leaf = 0;
                         }
+                        Initializer::Expr(e)
+                            if is_agg(&elem)
+                                && self.type_of_expr(e).unqualified() == elem.unqualified() =>
+                        {
+                            // Whole-element aggregate expression (e.g. GUID_INIT
+                            // compound literal): do not brace-elide into leaves.
+                            ensure(&mut elems, cursor, self);
+                            let et = elem.clone();
+                            elems[cursor] = self.init_to_const(&et, &item.value);
+                            cursor += 1;
+                            elide_elem = None;
+                            elide_leaf = 0;
+                        }
                         Initializer::Expr(_) => {
                             if elem_scalar {
                                 ensure(&mut elems, cursor, self);
