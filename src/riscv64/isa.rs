@@ -397,8 +397,8 @@ mod tests {
         assert_eq!(r4_type(OPCODE_MADD, 7, 0, 1, 2, 1, 3), 0x1a20f043);
         // csrrw a0,0x300,a1 = 0x30059573
         assert_eq!(i_type(OPCODE_SYSTEM, 1, 10, 11, 0x300), 0x30059573);
-        // lr.d a0,(a1) = 0x1005b52f
-        assert_eq!(r_type(OPCODE_AMO, 3, 0x02, 10, 11, 0), 0x1005b52f);
+        // lr.d a0,(a1) = 0x1005b52f (funct5=2 occupies bits 31:27 -> f7=8)
+        assert_eq!(r_type(OPCODE_AMO, 3, 0x08, 10, 11, 0), 0x1005b52f);
         assert_eq!(xreg("a0"), Some(10));
         assert_eq!(xreg("sp"), Some(2));
         assert_eq!(xreg("x31"), Some(31));

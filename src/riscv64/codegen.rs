@@ -332,7 +332,13 @@ fn emit_global(out: &mut String, ctx: &ModuleCtx, g: &IrGlobal) -> Result<(), St
     if align > 1 {
         out.push_str(&format!("\t.p2align {}\n", align.trailing_zeros()));
     }
-    sym_directives_data(out, &g.name, bind, "object", size);
+    sym_directives_data(
+        out,
+        &g.name,
+        bind,
+        if g.is_thread_local { "tls_object" } else { "object" },
+        size,
+    );
     out.push_str(&format!("{}:\n", g.name));
     match &g.init {
         None => {
@@ -1527,11 +1533,13 @@ impl<'a> FnGen<'a> {
             Terminator::Ret(v) => {
                 self.emit_return(*v)?;
                 self.w("\tld ra, -8(s0)");
-                let restore_disp = align_up(self.va_size + self.frame_cursor, 16) - self.va_size;
-                if restore_disp <= 2047 {
-                    self.w(&format!("\taddi sp, s0, {}", restore_disp));
+                // s0 = entry_sp - va_size, so entry_sp = s0 + va_size.
+                if self.va_size == 0 {
+                    self.w("\tmv sp, s0");
+                } else if self.va_size <= 2047 {
+                    self.w(&format!("\taddi sp, s0, {}", self.va_size));
                 } else {
-                    self.w(&format!("\tli t0, {}", restore_disp));
+                    self.w(&format!("\tli t0, {}", self.va_size));
                     self.w("\tadd sp, s0, t0");
                 }
                 self.w("\tld s0, -16(s0)");
@@ -1908,9 +1916,180 @@ impl<'a> FnGen<'a> {
         self.load_int_val(rd, v);
     }
 
+    fn is_i128(&self, ty: &Type) -> bool {
+        matches!(ty.kind, TypeKind::Int { bits: 128, .. })
+    }
+    fn load_i128(&mut self, lo: &str, hi: &str, v: ValueId) {
+        let off = self.home_off(v);
+        self.mem_op("ld", lo, "s0", off);
+        self.mem_op("ld", hi, "s0", off + 8);
+    }
+    fn store_i128(&mut self, id: ValueId, lo: &str, hi: &str) {
+        let off = self.home_off(id);
+        self.mem_op("sd", lo, "s0", off);
+        self.mem_op("sd", hi, "s0", off + 8);
+    }
+
+    fn gen_binop_128(&mut self, op: BinOp, a: ValueId, b: ValueId, id: ValueId, rty: &Type, aty: &Type, bty: &Type) -> Result<(), String> {
+        let signed = if self.is_i128(&norm_ty(aty, self.structs)) {
+            signed_ty(&norm_ty(aty, self.structs), self.structs)
+        } else {
+            signed_ty(&norm_ty(rty, self.structs), self.structs)
+        };
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                self.load_i128("t0", "t1", a);
+                self.load_i128("t2", "t3", b);
+                if op == BinOp::Add {
+                    self.w("\tadd t4, t0, t2");
+                    self.w("\tsltu t5, t4, t0");
+                    self.w("\tadd t1, t1, t3");
+                    self.w("\tadd t1, t1, t5");
+                } else {
+                    self.w("\tsub t4, t0, t2");
+                    self.w("\tsltu t5, t0, t2");
+                    self.w("\tsub t1, t1, t3");
+                    self.w("\tsub t1, t1, t5");
+                }
+                self.store_i128(id, "t4", "t1");
+            }
+            BinOp::Mul => {
+                self.load_i128("t0", "t1", a);
+                self.load_i128("t2", "t3", b);
+                self.w("\tmul t4, t0, t2");
+                self.w("\tmulhu t5, t0, t2");
+                self.w("\tmul t6, t0, t3");
+                self.w("\tadd t5, t5, t6");
+                self.w("\tmul t6, t1, t2");
+                self.w("\tadd t5, t5, t6");
+                self.store_i128(id, "t4", "t5");
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                self.load_i128("t0", "t1", a);
+                self.load_i128("t2", "t3", b);
+                let ins = match op {
+                    BinOp::BitAnd => "and",
+                    BinOp::BitOr => "or",
+                    _ => "xor",
+                };
+                self.w(&format!("\t{} t4, t0, t2", ins));
+                self.w(&format!("\t{} t5, t1, t3", ins));
+                self.store_i128(id, "t4", "t5");
+            }
+            BinOp::Shl => {
+                self.load_i128("t0", "t1", a);
+                self.load_int_val("t6", b);
+                let done = self.new_label("shld");
+                let lt64 = self.new_label("shll");
+                self.w(&format!("\tbeqz t6, {}", done));
+                self.w("\tli t5, 64");
+                self.w(&format!("\tbltu t6, t5, {}", lt64));
+                self.w("\tsub t5, t6, t5");
+                self.w("\tsll t1, t0, t5");
+                self.w("\tli t0, 0");
+                self.w(&format!("\tj {}", done));
+                self.w(&format!("{}:", lt64));
+                self.w("\tsll t2, t1, t6");
+                self.w("\tli t5, 64");
+                self.w("\tsub t5, t5, t6");
+                self.w("\tsrl t4, t0, t5");
+                self.w("\tor t1, t2, t4");
+                self.w("\tsll t0, t0, t6");
+                self.w(&format!("{}:", done));
+                self.store_i128(id, "t0", "t1");
+            }
+            BinOp::Shr => {
+                self.load_i128("t0", "t1", a);
+                self.load_int_val("t6", b);
+                let done = self.new_label("shrd");
+                let lt64 = self.new_label("shrl");
+                self.w(&format!("\tbeqz t6, {}", done));
+                self.w("\tli t5, 64");
+                self.w(&format!("\tbltu t6, t5, {}", lt64));
+                self.w("\tsub t5, t6, t5");
+                if signed {
+                    self.w("\tsra t0, t1, t5");
+                    self.w("\tsrai t1, t1, 63");
+                } else {
+                    self.w("\tsrl t0, t1, t5");
+                    self.w("\tli t1, 0");
+                }
+                self.w(&format!("\tj {}", done));
+                self.w(&format!("{}:", lt64));
+                self.w("\tli t5, 64");
+                self.w("\tsub t5, t5, t6");
+                self.w("\tsll t4, t1, t5");
+                self.w("\tsrl t3, t0, t6");
+                if signed {
+                    self.w("\tsra t2, t1, t6");
+                } else {
+                    self.w("\tsrl t2, t1, t6");
+                }
+                self.w("\tor t0, t3, t4");
+                self.w("\tmv t1, t2");
+                self.w(&format!("{}:", done));
+                self.store_i128(id, "t0", "t1");
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
+                self.load_i128("t0", "t1", a);
+                self.load_i128("t2", "t3", b);
+                match op {
+                    BinOp::Eq => {
+                        self.w("\txor t4, t0, t2");
+                        self.w("\txor t5, t1, t3");
+                        self.w("\tor t4, t4, t5");
+                        self.w("\tsltiu t0, t4, 1");
+                    }
+                    BinOp::Ne => {
+                        self.w("\txor t4, t0, t2");
+                        self.w("\txor t5, t1, t3");
+                        self.w("\tor t4, t4, t5");
+                        self.w("\tsltu t0, zero, t4");
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        // compute a < b into t4
+                        let hi_cmp = if signed { "slt" } else { "sltu" };
+                        self.w(&format!("\t{} t4, t1, t3", hi_cmp));
+                        self.w("\txor t5, t1, t3");
+                        self.w("\tsltiu t5, t5, 1");
+                        self.w("\tsltu t6, t0, t2");
+                        self.w("\tand t5, t5, t6");
+                        self.w("\tor t4, t4, t5");
+                        // compute b < a into t5
+                        self.w(&format!("\t{} t5, t3, t1", hi_cmp));
+                        self.w("\txor t6, t1, t3");
+                        self.w("\tsltiu t6, t6, 1");
+                        self.w("\tsltu a0, t2, t0");
+                        self.w("\tand t6, t6, a0");
+                        self.w("\tor t5, t5, t6");
+                        match op {
+                            BinOp::Lt => self.w("\tmv t0, t4"),
+                            BinOp::Gt => self.w("\tmv t0, t5"),
+                            BinOp::Le => {
+                                self.w("\txori t0, t5, 1");
+                            }
+                            _ => {
+                                self.w("\txori t0, t4, 1");
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                self.store_int_home(id, "t0");
+            }
+            _ => {
+                return Err("riscv64: unsupported __int128 operation".to_string());
+            }
+        }
+        Ok(())
+    }
+
     fn gen_binop(&mut self, op: BinOp, a: ValueId, b: ValueId, id: ValueId, rty: &Type) -> Result<(), String> {
         let aty = self.val_type(a);
         let bty = self.val_type(b);
+        if self.is_i128(&aty) || self.is_i128(&bty) || self.is_i128(&norm_ty(rty, self.structs)) {
+            return self.gen_binop_128(op, a, b, id, rty, &aty, &bty);
+        }
         let fb_a = float_bits(&aty);
         let fb_b = float_bits(&bty);
         let fb_r = float_bits(rty);
@@ -2071,6 +2250,36 @@ impl<'a> FnGen<'a> {
     }
 
     fn gen_unop(&mut self, op: UnOp, a: ValueId, id: ValueId, rty: &Type) -> Result<(), String> {
+        let aty0 = self.val_type(a);
+        if self.is_i128(&norm_ty(&aty0, self.structs)) || self.is_i128(&norm_ty(rty, self.structs)) {
+            match op {
+                UnOp::Neg => {
+                    self.load_i128("t0", "t1", a);
+                    self.w("\tneg t2, t0");
+                    self.w("\tsltu t3, zero, t0");
+                    self.w("\tnot t1, t1");
+                    self.w("\tadd t1, t1, t3");
+                    self.store_i128(id, "t2", "t1");
+                }
+                UnOp::Pos => self.emit_copy_home(a, id),
+                UnOp::BitNot => {
+                    self.load_i128("t0", "t1", a);
+                    self.w("\tnot t4, t0");
+                    self.w("\tnot t5, t1");
+                    self.store_i128(id, "t4", "t5");
+                }
+                UnOp::Not => {
+                    self.load_i128("t0", "t1", a);
+                    self.w("\tor t2, t0, t1");
+                    self.w("\tseqz t0, t2");
+                    self.store_int_home(id, "t0");
+                }
+                other => {
+                    return Err(format!("riscv64: unexpected IR unary op {:?} on __int128", other));
+                }
+            }
+            return Ok(());
+        }
         match op {
             UnOp::Neg => {
                 if let Some(bits) = float_bits(rty) {
@@ -2129,12 +2338,26 @@ impl<'a> FnGen<'a> {
             CastKind::ExtS | CastKind::ExtU => {
                 let signed = matches!(kind, CastKind::ExtS);
                 let src_sz = a_sz.min(8).max(1);
+                if a_sz > 8 && d_sz > 8 {
+                    let src = self.home_off(a);
+                    let dst = self.home_off(id);
+                    self.copy_home_bytes(dst, src, 16);
+                    return Ok(());
+                }
                 if src_sz >= 8 {
                     self.mem_op("ld", "t0", "s0", self.home_off(a));
                 } else {
                     self.load_int_off("t0", self.home_off(a), src_sz, signed);
                 }
                 self.store_int_home(id, "t0");
+                if d_sz > 8 {
+                    if signed {
+                        self.w("\tsrai t1, t0, 63");
+                    } else {
+                        self.w("\tli t1, 0");
+                    }
+                    self.mem_op("sd", "t1", "s0", self.home_off(id) + 8);
+                }
             }
             CastKind::BitCast => {
                 let min_sz = a_sz.min(d_sz).max(1);
@@ -2147,6 +2370,14 @@ impl<'a> FnGen<'a> {
                     } else {
                         self.load_raw_off("t0", self.home_off(a), min_sz);
                         self.store_raw_off("t0", self.home_off(id), min_sz);
+                        if d_sz > 8 {
+                            self.w("\tli t0, 0");
+                            let mut off = (min_sz + 7) / 8 * 8;
+                            while off < d_sz {
+                                self.mem_op("sd", "t0", "s0", self.home_off(id) + off as i64);
+                                off += 8;
+                            }
+                        }
                     }
                 } else {
                     let len = align_up(min_sz, 8);
@@ -2170,12 +2401,12 @@ impl<'a> FnGen<'a> {
                 }
             }
             CastKind::PtrToInt => {
-                if d_sz > 8 {
-                    let u = 0u128;
-                    let _ = u;
-                }
                 self.mem_op("ld", "t0", "s0", self.home_off(a));
                 self.store_int_home(id, "t0");
+                if d_sz > 8 {
+                    self.w("\tli t0, 0");
+                    self.mem_op("sd", "t0", "s0", self.home_off(id) + 8);
+                }
             }
             CastKind::IntToPtr => {
                 self.load_int_val("t0", a);
@@ -2339,20 +2570,28 @@ impl<'a> FnGen<'a> {
             self.w("\tfence iorw, iorw");
         }
         if op == AtomicRmwOp::Nand || (sz != 4 && sz != 8) {
-            // LR/SC loop with optional byte/half masking.
+            // LR/SC loop (masked on the containing aligned word for 1/2-byte).
             self.load_int_val("t0", ptr);
             self.load_int_val("t1", val);
-            // For size 4/8 use direct lr/sc; for 1/2 use aligned word mask.
             if sz == 4 || sz == 8 {
                 let w = if sz == 4 { "w" } else { "d" };
+                let mask: i64 = if sz == 4 { 0xffff_ffff } else { -1 };
                 let lp = self.new_label("rmw");
-                let done = self.new_label("rmwd");
                 self.w(&format!("{}:", lp));
                 self.w(&format!("\tlr.{}.aqrl t2, (t0)", w));
                 match op {
                     AtomicRmwOp::Nand => {
                         self.w("\tand t3, t2, t1");
+                        if sz == 4 {
+                            self.w("\tli t4, 0xffffffff");
+                            self.w("\tand t3, t3, t4");
+                        }
                         self.w("\tnot t3, t3");
+                        if sz == 4 {
+                            // keep only low 32 bits in the new value
+                            self.w("\tli t4, 0xffffffff");
+                            self.w("\tand t3, t3, t4");
+                        }
                     }
                     AtomicRmwOp::Add => self.w("\tadd t3, t2, t1"),
                     AtomicRmwOp::Sub => self.w("\tsub t3, t2, t1"),
@@ -2361,53 +2600,52 @@ impl<'a> FnGen<'a> {
                     AtomicRmwOp::Xor => self.w("\txor t3, t2, t1"),
                     AtomicRmwOp::Xchg => self.w("\tmv t3, t1"),
                 }
+                let _ = mask;
                 self.w(&format!("\tsc.{}.aqrl t4, t3, (t0)", w));
                 self.w(&format!("\tbnez t4, {}", lp));
                 self.store_int_home(id, "t2");
-                let _ = done;
             } else {
-                // 1/2-byte atomic via aligned word
-                self.w("\tandi t4, t0, -4");
+                // 1/2-byte atomic via aligned word mask.
+                let unshifted_mask: i64 = if sz == 1 { 0xff } else { 0xffff };
+                // t0=addr, t1=val, t2=shift, t3=base, t4=shifted mask, a0=unshifted mask
                 self.w("\tandi t2, t0, 3");
                 self.w("\tslli t2, t2, 3");
-                self.w("\tli t3, 255");
-                if sz == 2 {
-                    self.w("\tli t3, 65535");
-                }
-                self.w("\tsll t3, t3, t2");
-                self.w("\tnot t3, t3"); // mask keep
+                self.w("\tandi t3, t0, -4");
+                self.w(&format!("\tli a0, {}", unshifted_mask));
+                self.w("\tand t1, t1, a0");
+                self.w("\tsll t4, a0, t2");
                 let lp = self.new_label("rmwb");
+                let retry = self.new_label("rmwr");
                 self.w(&format!("{}:", lp));
-                self.w(&format!("\tlr.w.aqrl t4, (t4)"));
-                // old value in t4
-                self.w("\tmv t5, t4");
-                self.w("\tand t5, t5, t3");
-                self.w("\tsrl t5, t5, t2"); // old byte value
-                // compute new in t2? re-derive shift
-                // new = op(old_bits_in_place, val)
-                self.w("\tandi t6, t0, 3");
-                self.w("\tslli t6, t6, 3");
-                self.w("\tsll t1, t1, t6"); // shift val into place (val clobbered; fine)
+                self.w("\tlr.w.aqrl t5, (t3)");
+                self.w("\tand t6, t5, t4");
+                self.w("\tsrl t6, t6, t2"); // old field, unshifted
                 match op {
-                    AtomicRmwOp::Add => self.w("\tadd t6, t4, t1"),
-                    AtomicRmwOp::Sub => self.w("\tsub t6, t4, t1"),
-                    AtomicRmwOp::And => self.w("\tand t6, t4, t1"),
-                    AtomicRmwOp::Or => self.w("\tor t6, t4, t1"),
-                    AtomicRmwOp::Xor => self.w("\txor t6, t4, t1"),
+                    AtomicRmwOp::Add => self.w("\tadd a1, t6, t1"),
+                    AtomicRmwOp::Sub => self.w("\tsub a1, t6, t1"),
+                    AtomicRmwOp::And => self.w("\tand a1, t6, t1"),
+                    AtomicRmwOp::Or => self.w("\tor a1, t6, t1"),
+                    AtomicRmwOp::Xor => self.w("\txor a1, t6, t1"),
                     AtomicRmwOp::Nand => {
-                        self.w("\tand t6, t4, t1");
-                        self.w("\tnot t6, t6");
+                        self.w("\tand a1, t6, t1");
+                        self.w("\tnot a1, a1");
                     }
-                    AtomicRmwOp::Xchg => self.w("\tmv t6, t1"),
+                    AtomicRmwOp::Xchg => self.w("\tmv a1, t1"),
                 }
-                // hmm mask for add needs byte mask; simpler: we only support
-                // aligned 4/8 atomics well; byte atomic path approximates with
-                // word ops on masked byte.
-                self.w("\tandi t4, t0, -4");
-                self.w(&format!("\tsc.w.aqrl t5, t6, (t4)"));
-                self.w(&format!("\tbnez t5, {}", lp));
-                self.store_int_home(id, "t5");
-                let _ = lp;
+                self.w("\tand a1, a1, a0");
+                self.w("\tsll a1, a1, t2");
+                self.w("\tnot a2, t4");
+                self.w("\tand a2, t5, a2");
+                self.w("\tor a2, a2, a1");
+                self.w("\tsc.w.aqrl a3, a2, (t3)");
+                self.w(&format!("\tbnez a3, {}", retry));
+                // done: store old field (t6) as result
+                let done = self.new_label("rmwbd");
+                self.w(&format!("\tj {}", done));
+                self.w(&format!("{}:", retry));
+                self.w(&format!("\tj {}", lp));
+                self.w(&format!("{}:", done));
+                self.store_int_home(id, "t6");
             }
             if order == AtomicOrder::SeqCst {
                 self.w("\tfence iorw, iorw");
@@ -2421,7 +2659,7 @@ impl<'a> FnGen<'a> {
         let mnem = match op {
             AtomicRmwOp::Xchg => "amoswap",
             AtomicRmwOp::Add => "amoadd",
-            AtomicRmwOp::Sub => "amosub",
+            AtomicRmwOp::Sub => "amoadd",
             AtomicRmwOp::And => "amoand",
             AtomicRmwOp::Or => "amoor",
             AtomicRmwOp::Xor => "amoxor",
@@ -2447,14 +2685,12 @@ impl<'a> FnGen<'a> {
         rty: &Type,
         order: AtomicOrder,
     ) -> Result<(), String> {
-        let _ = order;
+        let _ = (rty, order);
         self.load_int_val("t0", ptr);
         self.load_int_val("t1", expected_ptr);
         self.load_int_val("t2", new_val);
-        let esz = self.ty_size(&self.val_type(expected_ptr)).min(8);
         let nty = norm_ty(&self.val_type(new_val), self.structs);
         let sz = self.ty_size(&nty).min(8).max(1);
-        let _ = esz;
         if sz == 4 || sz == 8 {
             let w = if sz == 4 { "w" } else { "d" };
             let ldop = if sz == 4 { "lw" } else { "ld" };
@@ -2477,23 +2713,40 @@ impl<'a> FnGen<'a> {
             self.store_int_home(id, "t6");
             self.w(&format!("{}:", done));
         } else {
-            // 1/2 byte fallback: plain aligned word path omitted; use byte
-            // load/store compare (single-threaded correctness for now).
+            // 1/2-byte compare-exchange via aligned word mask.
+            let unshifted_mask: i64 = if sz == 1 { 0xff } else { 0xffff };
             let ldop = if sz == 1 { "lbu" } else { "lhu" };
             let stop = if sz == 1 { "sb" } else { "sh" };
+            // expected value (zero-extended) in t3
             self.w(&format!("\t{} t3, 0(t1)", ldop));
-            self.w(&format!("\t{} t4, 0(t0)", ldop));
-            let fail = self.new_label("cxf");
-            let done = self.new_label("cxd");
-            self.w(&format!("\tbne t4, t3, {}", fail));
-            self.w(&format!("\t{} t2, 0(t0)", stop));
-            self.w("\tli t6, 1");
-            self.store_int_home(id, "t6");
+            // t4 = base word addr, t5 = shift, a0 = mask, a1 = new bits in place
+            self.w("\tandi t4, t0, -4");
+            self.w("\tandi t5, t0, 3");
+            self.w("\tslli t5, t5, 3");
+            self.w(&format!("\tli a0, {}", unshifted_mask));
+            self.w("\tand a1, t2, a0");
+            self.w("\tsll a1, a1, t5");
+            self.w("\tsll a2, a0, t5"); // shifted mask
+            self.w("\tnot a3, a2");
+            let lp = self.new_label("cxb");
+            let fail = self.new_label("cxbf");
+            let done = self.new_label("cxbd");
+            self.w(&format!("{}:", lp));
+            self.w("\tlr.w.aqrl t6, (t4)");
+            self.w("\tand a4, t6, a2");
+            self.w("\tsrl a4, a4, t5"); // old field
+            self.w(&format!("\tbne a4, t3, {}", fail));
+            self.w("\tand a5, t6, a3");
+            self.w("\tor a5, a5, a1");
+            self.w("\tsc.w.aqrl a6, a5, (t4)");
+            self.w(&format!("\tbnez a6, {}", lp));
+            self.w("\tli t3, 1");
+            self.store_int_home(id, "t3");
             self.w(&format!("\tj {}", done));
             self.w(&format!("{}:", fail));
-            self.w(&format!("\t{} t4, 0(t1)", stop));
-            self.w("\tli t6, 0");
-            self.store_int_home(id, "t6");
+            self.w(&format!("\t{} a4, 0(t1)", stop));
+            self.w("\tli t3, 0");
+            self.store_int_home(id, "t3");
             self.w(&format!("{}:", done));
         }
         Ok(())
@@ -3058,8 +3311,6 @@ impl<'a> FnGen<'a> {
         clobbers: &[String],
         targets: &[(String, crate::ir::BlockId)],
     ) -> Result<(), String> {
-        // Structural split from lowering: the first outputs.len() entries of
-        // inputs are the output temp addresses.
         let k = outputs.len();
         let mut aux_temps: Vec<ValueId> = Vec::new();
         let mut real_inputs: Vec<(String, Option<String>, ValueId)> = inputs.to_vec();
@@ -3070,200 +3321,422 @@ impl<'a> FnGen<'a> {
                     Some(InstrKind::Alloca { .. })
                 )
             });
-            if first_k_alloca {
+            let first_k_m = inputs[..k].iter().all(|x| x.0.contains('m'));
+            if first_k_alloca || first_k_m {
                 aux_temps = inputs[..k].iter().map(|x| x.2).collect();
                 real_inputs = inputs[k..].to_vec();
             }
         }
-        // Operand numbering: outputs 0..k, then real inputs.
-        let total_ops = k + real_inputs.len();
-        // Choose a register for each operand. Use a conservative pool of
-        // caller-saved registers not used by clobbers.
-        let mut used: HashSet<String> = HashSet::new();
-        let mut clobber_set: HashSet<String> = HashSet::new();
+        let n_out = outputs.len();
+        let n_in = real_inputs.len();
+        let total = n_out + n_in;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum OKind {
+            Gp,
+            Fp,
+            Mem,
+            Imm,
+            Tie(usize),
+        }
+        let mut cons = vec![String::new(); total];
+        for i in 0..n_out {
+            cons[i] = outputs[i].constraint.clone();
+        }
+        for j in 0..n_in {
+            cons[n_out + j] = real_inputs[j].0.clone();
+        }
+        let mut kinds = vec![OKind::Gp; total];
+        for i in 0..total {
+            let c = cons[i].trim().to_string();
+            let stripped: String = c
+                .chars()
+                .filter(|ch| !matches!(ch, '=' | '+' | '&'))
+                .collect();
+            if i >= n_out && stripped.len() == 1 && stripped.chars().next().unwrap().is_ascii_digit() {
+                let d = stripped.chars().next().unwrap().to_digit(10).unwrap() as usize;
+                if d < n_out {
+                    kinds[i] = OKind::Tie(d);
+                    continue;
+                }
+            }
+            let has_reg = stripped
+                .chars()
+                .any(|ch| matches!(ch, 'r' | 'q' | 'l' | 'a' | 'b' | 'c' | 'd' | 'e' | 'g' | 'h' | 'S' | 'D' | 'R'));
+            let has_fp = stripped
+                .chars()
+                .any(|ch| matches!(ch, 'f' | 't' | 'u' | 'x' | 'v' | 'w'));
+            let has_mem = stripped
+                .chars()
+                .any(|ch| matches!(ch, 'm' | 'o' | 'V' | 's'));
+            let has_imm = stripped.chars().any(|ch| matches!(ch, 'i' | 'n'));
+            kinds[i] = if has_reg {
+                OKind::Gp
+            } else if has_fp {
+                OKind::Fp
+            } else if has_mem {
+                OKind::Mem
+            } else if has_imm {
+                OKind::Imm
+            } else {
+                OKind::Gp
+            };
+        }
+        // Clobbered register names.
+        let mut clobber_names: HashSet<String> = HashSet::new();
         for c in clobbers {
             let lc = c.trim().to_ascii_lowercase();
-            clobber_set.insert(lc.clone());
-            used.insert(lc);
-        }
-        for t in ["t0", "t1", "t2", "t3", "t4", "t5", "t6"] {
-            if clobber_set.contains(t) {
-                // still available? avoid clobbering if marked; skip from pool
-            }
-        }
-        let pool = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"];
-        let mut op_regs: Vec<String> = vec![String::new(); total_ops];
-        let mut op_is_mem: Vec<bool> = vec![false; total_ops];
-        // Allocate output registers first.
-        for i in 0..total_ops {
-            let constraint = if i < k {
-                outputs[i].constraint.clone()
-            } else {
-                real_inputs[i - k].0.clone()
-            };
-            let has_reg = constraint
-                .chars()
-                .any(|ch| matches!(ch, 'r' | '=' | '+' | 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'l' | 'q' | 't' | 'u' | 'w' | 'x'));
-            let only_mem = constraint
-                .chars()
-                .all(|ch| matches!(ch, 'm' | 'o' | 'V' | 's' | '=' | '&' | '+' | ' ' | ','))
-                && constraint.chars().any(|ch| matches!(ch, 'm' | 'o' | 'V'));
-            let _ = has_reg;
-            if only_mem {
-                op_is_mem[i] = true;
+            if lc == "memory" || lc == "cc" || lc.is_empty() {
                 continue;
             }
-            // pick first free pool register (skip hard clobbers unless needed)
-            let mut chosen = None;
-            for cand in pool.iter() {
-                let cstr = cand.to_string();
-                if used.contains(&cstr) {
-                    continue;
-                }
-                if clobber_set.contains(*cand) {
-                    continue;
-                }
-                chosen = Some(cstr);
-                break;
+            // Normalize xN/fN names to ABI names so the pool check works.
+            if let Some(x) = crate::riscv64::isa::xreg(&lc) {
+                clobber_names.insert(crate::riscv64::isa::xreg_name(x).to_string());
+            } else if let Some(f) = crate::riscv64::isa::freg(&lc) {
+                clobber_names.insert(format!("f{}", f));
+            } else {
+                clobber_names.insert(lc);
             }
-            let Some(reg) = chosen else {
-                return Err("riscv64: inline asm ran out of registers for constraints".to_string());
-            };
-            used.insert(reg.clone());
-            op_regs[i] = reg;
         }
-        // Check for a memory-only operand: substitute an address expression
-        // using the pointer value.
-        // Load inputs (output temps are already in memory homes).
-        // First, for in-out outputs (+), lowering preloaded the temp home.
-        for i in 0..k {
-            if op_is_mem[i] {
-                let ptr_v = aux_temps.get(i).copied();
-                if let Some(pv) = ptr_v {
-                    let reg = op_regs[i].clone();
-                    if reg.is_empty() {
-                        // memory operand: emit nothing loaded; substitution
-                        // will use the pointer address via a register.
+        let gp_pool: Vec<&str> = vec![
+            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+        ];
+        let fp_pool: Vec<String> = {
+            let mut v: Vec<String> = Vec::new();
+            for i in 0..12 {
+                v.push(format!("ft{}", i));
+            }
+            for i in 0..8 {
+                v.push(format!("fa{}", i));
+            }
+            v
+        };
+        let mut used_gp: HashSet<String> = HashSet::new();
+        let mut used_fp: HashSet<String> = HashSet::new();
+        let mut op_regs: Vec<String> = vec![String::new(); total];
+        let mut tied_input: Vec<Option<usize>> = vec![None; n_out];
+        let mut tied_of_input: Vec<Option<usize>> = vec![None; n_in];
+        // Allocate outputs first (explicit registers in constraints like "a0" not
+        // modeled; treat as allocatable GP).
+        for i in 0..n_out {
+            match kinds[i] {
+                OKind::Gp => {
+                    let mut chosen = None;
+                    for cand in &gp_pool {
+                        if !used_gp.contains(*cand) && !clobber_names.contains(*cand) {
+                            chosen = Some(cand.to_string());
+                            break;
+                        }
                     }
-                    let _ = pv;
+                    if chosen.is_none() {
+                        // allow reusing a clobbered-by-list register only if not used
+                        for cand in &gp_pool {
+                            if !used_gp.contains(*cand) {
+                                chosen = Some(cand.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    let reg = chosen.ok_or_else(|| {
+                        "riscv64: inline asm ran out of GP registers for constraints".to_string()
+                    })?;
+                    used_gp.insert(reg.clone());
+                    op_regs[i] = reg;
                 }
+                OKind::Fp => {
+                    let mut chosen = None;
+                    for cand in &fp_pool {
+                        if !used_fp.contains(cand) && !clobber_names.contains(cand) {
+                            chosen = Some(cand.clone());
+                            break;
+                        }
+                    }
+                    if chosen.is_none() {
+                        for cand in &fp_pool {
+                            if !used_fp.contains(cand) {
+                                chosen = Some(cand.clone());
+                                break;
+                            }
+                        }
+                    }
+                    let reg = chosen.ok_or_else(|| {
+                        "riscv64: inline asm ran out of FP registers for constraints".to_string()
+                    })?;
+                    used_fp.insert(reg.clone());
+                    op_regs[i] = reg;
+                }
+                _ => {}
             }
         }
-        // For register outputs: initialize from temp home if '+' did not preload? lowering did.
-        // Load register inputs from their homes.
-        for i in 0..k {
-            if !op_is_mem[i] && !op_regs[i].is_empty() {
-                if let Some(pv) = aux_temps.get(i) {
-                    let reg = op_regs[i].clone();
-                    // Output-only "=" has no initial value; '+' was preloaded
-                    // into the temp home by lowering, so always load for '+'.
-                    if outputs[i].constraint.contains('+') {
-                        let home = self.home_off(*pv);
-                        self.mem_op("ld", &reg, "s0", home);
+        // Allocate inputs (handling tied-digit constraints).
+        for j in 0..n_in {
+            let idx = n_out + j;
+            match kinds[idx] {
+                OKind::Tie(d) => {
+                    if op_regs[d].is_empty() {
+                        if kinds[d] == OKind::Fp {
+                            let mut chosen = None;
+                            for cand in &fp_pool {
+                                if !used_fp.contains(cand) && !clobber_names.contains(cand) {
+                                    chosen = Some(cand.clone());
+                                    break;
+                                }
+                            }
+                            let reg = chosen.ok_or_else(|| {
+                                "riscv64: inline asm ran out of FP registers".to_string()
+                            })?;
+                            used_fp.insert(reg.clone());
+                            op_regs[d] = reg;
+                        } else {
+                            let mut chosen = None;
+                            for cand in &gp_pool {
+                                if !used_gp.contains(*cand) && !clobber_names.contains(*cand) {
+                                    chosen = Some(cand.to_string());
+                                    break;
+                                }
+                            }
+                            let reg = chosen.ok_or_else(|| {
+                                "riscv64: inline asm ran out of GP registers".to_string()
+                            })?;
+                            used_gp.insert(reg.clone());
+                            op_regs[d] = reg;
+                        }
+                    }
+                    op_regs[idx] = op_regs[d].clone();
+                    tied_of_input[j] = Some(d);
+                    tied_input[d] = Some(j);
+                }
+                OKind::Gp => {
+                    let mut chosen = None;
+                    for cand in &gp_pool {
+                        if !used_gp.contains(*cand) && !clobber_names.contains(*cand) {
+                            chosen = Some(cand.to_string());
+                            break;
+                        }
+                    }
+                    if chosen.is_none() {
+                        for cand in &gp_pool {
+                            if !used_gp.contains(*cand) {
+                                chosen = Some(cand.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    let reg = chosen.ok_or_else(|| {
+                        "riscv64: inline asm ran out of GP registers for constraints".to_string()
+                    })?;
+                    used_gp.insert(reg.clone());
+                    op_regs[idx] = reg;
+                }
+                OKind::Fp => {
+                    let mut chosen = None;
+                    for cand in &fp_pool {
+                        if !used_fp.contains(cand) && !clobber_names.contains(cand) {
+                            chosen = Some(cand.clone());
+                            break;
+                        }
+                    }
+                    if chosen.is_none() {
+                        for cand in &fp_pool {
+                            if !used_fp.contains(cand) {
+                                chosen = Some(cand.clone());
+                                break;
+                            }
+                        }
+                    }
+                    let reg = chosen.ok_or_else(|| {
+                        "riscv64: inline asm ran out of FP registers for constraints".to_string()
+                    })?;
+                    used_fp.insert(reg.clone());
+                    op_regs[idx] = reg;
+                }
+                _ => {}
+            }
+        }
+        // Memory operand address registers.
+        let mut mem_regs: HashMap<usize, String> = HashMap::new();
+        for i in 0..total {
+            if kinds[i] == OKind::Mem {
+                let mut chosen = None;
+                for cand in &gp_pool {
+                    if !used_gp.contains(*cand) && !clobber_names.contains(*cand) {
+                        chosen = Some(cand.to_string());
+                        break;
+                    }
+                }
+                if chosen.is_none() {
+                    for cand in &gp_pool {
+                        if !used_gp.contains(*cand) {
+                            chosen = Some(cand.to_string());
+                            break;
+                        }
+                    }
+                }
+                let reg = chosen.ok_or_else(|| {
+                    "riscv64: inline asm ran out of GP registers for memory operands".to_string()
+                })?;
+                used_gp.insert(reg.clone());
+                mem_regs.insert(i, reg);
+            }
+        }
+        // Output types (pointee of the alloca pointer value).
+        let mut out_tys: Vec<Type> = Vec::new();
+        for i in 0..n_out {
+            let ty = aux_temps
+                .get(i)
+                .map(|pv| match &self.val_type(*pv).kind {
+                    TypeKind::Pointer(p) => (**p).clone(),
+                    _ => Type::int(64, true),
+                })
+                .unwrap_or_else(|| Type::int(64, true));
+            out_tys.push(ty);
+        }
+        let out_storage = |this: &Self, i: usize| -> Option<i64> {
+            aux_temps.get(i).and_then(|pv| this.alloca_storage.get(&pv.0).copied())
+        };
+        let load_value_into_gp = |this: &mut Self, reg: &str, v: ValueId| {
+            let ty = this.val_type(v);
+            if let Some(bits) = float_bits(&ty) {
+                let off = this.home_off(v);
+                if bits == 32 {
+                    this.mem_op("lwu", reg, "s0", off);
+                } else {
+                    this.mem_op("ld", reg, "s0", off);
+                }
+            } else if this.is_scalar_reg(&ty) {
+                this.load_int_val(reg, v);
+            } else {
+                this.emit_addr(reg, "s0", this.home_off(v));
+            }
+        };
+        let load_value_into_fp = |this: &mut Self, reg: &str, v: ValueId| {
+            let ty = this.val_type(v);
+            let bits = float_bits(&ty).unwrap_or(64);
+            let off = this.home_off(v);
+            if bits == 32 {
+                this.mem_op("flw", reg, "s0", off);
+            } else {
+                this.mem_op("fld", reg, "s0", off);
+            }
+        };
+        // Initialize outputs: tied input or '+' preloaded value.
+        for i in 0..n_out {
+            if op_regs[i].is_empty() {
+                continue;
+            }
+            let reg = op_regs[i].clone();
+            if let Some(j) = tied_input[i] {
+                let v = real_inputs[j].2;
+                if kinds[i] == OKind::Fp || op_regs[i].starts_with("ft") || op_regs[i].starts_with("fa") {
+                    load_value_into_fp(self, &reg, v);
+                } else {
+                    load_value_into_gp(self, &reg, v);
+                }
+            } else if outputs[i].constraint.contains('+') {
+                if let Some(st) = out_storage(self, i) {
+                    let oty = out_tys[i].clone();
+                    if op_regs[i].starts_with("ft") || op_regs[i].starts_with("fa") {
+                        let bits = float_bits(&oty).unwrap_or(64);
+                        if bits == 32 {
+                            self.mem_op("flw", &reg, "s0", st);
+                        } else {
+                            self.mem_op("fld", &reg, "s0", st);
+                        }
+                    } else {
+                        let sz = self.ty_size(&norm_ty(&oty, self.structs)).min(8).max(1);
+                        self.load_int_off(&reg, st, sz, true);
                     }
                 }
             }
         }
-        for j in 0..real_inputs.len() {
-            let i = k + j;
-            if op_is_mem[i] {
+        // Load inputs into registers.
+        for j in 0..n_in {
+            let idx = n_out + j;
+            if tied_of_input[j].is_some() {
                 continue;
             }
             let v = real_inputs[j].2;
-            let ty = self.val_type(v);
-            if let Some(bits) = float_bits(&ty) {
-                if !op_regs[i].is_empty() {
-                    let reg = op_regs[i].clone();
-                    if reg.starts_with('f') || reg.starts_with("ft") || reg.starts_with("fa") || reg.starts_with("fs") {
-                        // map pool doesn't contain float regs; fallback
-                    }
-                    if bits == 32 {
-                        let off = self.home_off(v);
-                        self.mem_op("lwu", &reg, "s0", off);
-                    } else {
-                        let off = self.home_off(v);
-                        self.mem_op("ld", &reg, "s0", off);
-                    }
+            match kinds[idx] {
+                OKind::Gp => {
+                    let reg = op_regs[idx].clone();
+                    load_value_into_gp(self, &reg, v);
                 }
-            } else if self.is_scalar_reg(&ty) {
-                let reg = op_regs[i].clone();
-                self.load_int_val(&reg, v);
-            } else {
-                // aggregate/wide input: pass address in reg
-                let reg = op_regs[i].clone();
-                self.emit_addr(&reg, "s0", self.home_off(v));
+                OKind::Fp => {
+                    let reg = op_regs[idx].clone();
+                    load_value_into_fp(self, &reg, v);
+                }
+                _ => {}
             }
         }
-        // Also handle memory-only operands by allocating an address register
-        // on demand at substitution time? Simpler: allocate a register for
-        // address expressions up front.
-        let mut mem_regs: HashMap<usize, String> = HashMap::new();
-        for i in 0..total_ops {
-            if op_is_mem[i] {
-                let mut chosen = None;
-                for cand in pool.iter() {
-                    let cstr = cand.to_string();
-                    if used.contains(&cstr) || clobber_set.contains(*cand) {
-                        continue;
-                    }
-                    chosen = Some(cstr);
-                    break;
-                }
-                if let Some(reg) = chosen {
-                    used.insert(reg.clone());
-                    mem_regs.insert(i, reg);
-                }
-            }
-        }
-        // Build substitutions.
-        let mut subst: Vec<String> = vec![String::new(); total_ops];
-        for i in 0..total_ops {
-            if op_is_mem[i] {
-                if let Some(reg) = mem_regs.get(&i) {
-                    subst[i] = format!("0({})", reg);
-                } else {
-                    subst[i] = String::new();
+        // Load memory addresses.
+        for (&i, reg) in mem_regs.clone().iter() {
+            if i < n_out {
+                if let Some(pv) = aux_temps.get(i) {
+                    self.load_int_val(reg, *pv);
                 }
             } else {
-                subst[i] = op_regs[i].clone();
+                let v = real_inputs[i - n_out].2;
+                self.load_int_val(reg, v);
             }
         }
-        // Prepare memory operand address registers from input homes.
-        for i in 0..total_ops {
-            if let Some(reg) = mem_regs.get(&i).cloned() {
-                if i < k {
-                    if let Some(pv) = aux_temps.get(i) {
-                        self.load_int_val(&reg, *pv);
+        // Build operand text.
+        let mut texts: Vec<String> = vec![String::new(); total];
+        for i in 0..total {
+            match kinds[i] {
+                OKind::Gp | OKind::Fp => texts[i] = op_regs[i].clone(),
+                OKind::Tie(_) => texts[i] = op_regs[i].clone(),
+                OKind::Mem => {
+                    if let Some(reg) = mem_regs.get(&i) {
+                        texts[i] = format!("0({})", reg);
                     }
-                } else {
-                    let v = real_inputs[i - k].2;
-                    let ty = self.val_type(v);
-                    if ty.is_pointer() {
-                        self.load_int_val(&reg, v);
+                }
+                OKind::Imm => {
+                    let v = if i < n_out {
+                        aux_temps.get(i).copied()
                     } else {
-                        self.emit_addr(&reg, "s0", self.home_off(v));
+                        Some(real_inputs[i - n_out].2)
+                    };
+                    if let Some(vid) = v {
+                        if let Some(ins) = self.find_instr(vid) {
+                            match &ins.kind {
+                                InstrKind::ConstInt(n) => texts[i] = format!("{}", n),
+                                InstrKind::ConstGlobal(sym, add) => {
+                                    texts[i] = if *add == 0 {
+                                        sym.clone()
+                                    } else if *add > 0 {
+                                        format!("{}+{}", sym, add)
+                                    } else {
+                                        format!("{}{}", sym, add)
+                                    };
+                                }
+                                InstrKind::ConstBlockAddr(fname, label) => {
+                                    texts[i] = resolve_block_addr(&self.module.functions, fname, label);
+                                }
+                                _ => {
+                                    texts[i] = "0".to_string();
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        // Named operands.
+        // Named operands map.
         let mut named: HashMap<String, usize> = HashMap::new();
-        for i in 0..k {
+        for i in 0..n_out {
             if let Some(n) = &outputs[i].name {
                 named.insert(n.clone(), i);
             }
         }
-        for j in 0..real_inputs.len() {
+        for j in 0..n_in {
             if let Some(n) = &real_inputs[j].1 {
-                named.insert(n.clone(), k + j);
+                named.insert(n.clone(), n_out + j);
             }
         }
-        // Target labels (%l) are substituted with block labels.
         let mut tgt_names: HashMap<String, String> = HashMap::new();
         for (name, bid) in targets {
             tgt_names.insert(name.clone(), self.block_label(*bid));
         }
-        // Expand template into assembly text; handle newlines and % escapes.
+        // Substitute template.
         let mut expanded = String::new();
         let bytes = template.as_bytes();
         let mut p = 0;
@@ -3275,41 +3748,43 @@ impl<'a> FnGen<'a> {
                     p += 2;
                     continue;
                 }
-                if p + 1 < bytes.len() && bytes[p + 1] == b'[' {
-                    if let Some(end) = template[p + 2..].find(']') {
-                        let name = &template[p + 2..p + 2 + end];
-                        if let Some(&idx) = named.get(name) {
-                            expanded.push_str(&subst[idx]);
+                // Optional modifier letters: l (label), c (constant).
+                let mut q = p + 1;
+                let modc = if q < bytes.len() && (bytes[q] == b'l' || bytes[q] == b'c') {
+                    let m = bytes[q];
+                    q += 1;
+                    Some(m)
+                } else {
+                    None
+                };
+                if q < bytes.len() && bytes[q] == b'[' {
+                    if let Some(end) = template[q + 1..].find(']') {
+                        let name = &template[q + 1..q + 1 + end];
+                        if modc == Some(b'l') {
+                            if let Some(lbl) = tgt_names.get(name) {
+                                expanded.push_str(lbl);
+                            }
+                        } else if let Some(&idx) = named.get(name) {
+                            expanded.push_str(&texts[idx]);
                         }
-                        p = p + 2 + end + 1;
+                        p = q + 1 + end + 1;
                         continue;
                     }
                 }
-                if p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
-                    let mut q = p + 1;
-                    while q < bytes.len() && bytes[q].is_ascii_digit() {
-                        q += 1;
+                if q < bytes.len() && bytes[q].is_ascii_digit() {
+                    let mut r = q;
+                    while r < bytes.len() && bytes[r].is_ascii_digit() {
+                        r += 1;
                     }
-                    let idx: usize = template[p + 1..q].parse().unwrap_or(0);
-                    if idx < subst.len() {
-                        expanded.push_str(&subst[idx]);
-                    }
-                    p = q;
-                    continue;
-                }
-                if p + 2 < bytes.len() && (bytes[p + 1] == b'l' || bytes[p + 1] == b'c') {
-                    let ch = bytes[p + 1];
-                    let mut q = p + 2;
-                    while q < bytes.len() && bytes[q].is_ascii_digit() {
-                        q += 1;
-                    }
-                    let idx: usize = template[p + 2..q].parse().unwrap_or(0);
-                    if ch == b'l' {
-                        if let Some((_, label)) = targets.get(idx) {
-                            expanded.push_str(&self.block_label(*label));
+                    let idx: usize = template[q..r].parse().unwrap_or(0);
+                    if modc == Some(b'l') {
+                        if let Some((_, bid)) = targets.get(idx) {
+                            expanded.push_str(&self.block_label(*bid));
                         }
+                    } else if idx < total {
+                        expanded.push_str(&texts[idx]);
                     }
-                    p = q;
+                    p = r;
                     continue;
                 }
                 expanded.push('%');
@@ -3319,39 +3794,45 @@ impl<'a> FnGen<'a> {
             expanded.push(b as char);
             p += 1;
         }
-        // Emit body; split lines so labels can be emitted by the assembler.
-        for line in expanded.lines() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            self.w(&format!("\t{}", t));
-        }
-        // Store register outputs back into their temp homes.
-        for i in 0..k {
-            if op_is_mem[i] || op_regs[i].is_empty() {
-                continue;
-            }
-            if let Some(pv) = aux_temps.get(i) {
-                let reg = op_regs[i].clone();
-                let ty = self.val_type(*pv);
-                if let Some(bits) = float_bits(&ty) {
-                    // float output temp homes are 8 bytes raw
-                    let home = self.home_off(*pv);
-                    if bits == 32 {
-                        self.mem_op("sw", &reg, "s0", home);
-                    } else {
-                        self.mem_op("sd", &reg, "s0", home);
-                    }
-                } else {
-                    let home = self.home_off(*pv);
-                    // preserve only output type width if narrow? store full 8
-                    self.mem_op("sd", &reg, "s0", home);
+        // Emit body lines.
+        for raw_line in expanded.lines() {
+            for part in raw_line.split(';') {
+                let t = part.trim();
+                if t.is_empty() {
+                    continue;
                 }
+                self.w(&format!("\t{}", t));
+            }
+        }
+        // Store register outputs back into their temp storage.
+        for i in 0..n_out {
+            if op_regs[i].is_empty() {
+                continue;
+            }
+            let Some(st) = out_storage(self, i) else {
+                continue;
+            };
+            let reg = op_regs[i].clone();
+            let oty = out_tys[i].clone();
+            if op_regs[i].starts_with("ft") || op_regs[i].starts_with("fa") {
+                let bits = float_bits(&oty).unwrap_or(64);
+                if bits == 32 {
+                    self.mem_op("fsw", &reg, "s0", st);
+                } else {
+                    self.mem_op("fsd", &reg, "s0", st);
+                }
+            } else {
+                let sz = if let Some(bits) = float_bits(&oty) {
+                    if bits == 32 { 4 } else { 8 }
+                } else {
+                    self.ty_size(&norm_ty(&oty, self.structs)).min(8).max(1)
+                };
+                self.store_raw_off(&reg, st, sz);
             }
         }
         Ok(())
     }
+
 }
 
 pub fn compile_module_text(

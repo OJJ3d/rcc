@@ -1873,6 +1873,34 @@ fn pure_const(e: &Expr) -> Option<i64> {
     }
 }
 
+/// If `e` is a simple reference to a symbol defined with an absolute value
+/// (e.g. `.set name, 42`), return (name, addend) so relocation fixups can
+/// reference the ELF SHN_ABS symbol instead of folding it to a constant.
+fn abs_sym_expr_ref(e: &Expr, symbols: &HashMap<String, Symbol>) -> Option<(String, i64)> {
+    match e {
+        Expr::Sym(n) => symbols
+            .get(n)
+            .filter(|s| s.abs.is_some())
+            .map(|_| (n.clone(), 0)),
+        Expr::Bin(op @ ('+' | '-'), a, b) => {
+            if let Some((n, add)) = abs_sym_expr_ref(a, symbols) {
+                if let Some(v) = pure_const(b) {
+                    return Some((n, if *op == '+' { add.wrapping_add(v) } else { add.wrapping_sub(v) }));
+                }
+            }
+            if *op == '+' {
+                if let Some((n, add)) = abs_sym_expr_ref(b, symbols) {
+                    if let Some(v) = pure_const(a) {
+                        return Some((n, add.wrapping_add(v)));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn eval_expr(
     e: &Expr,
     symbols: &HashMap<String, Symbol>,
@@ -2128,6 +2156,7 @@ impl Assembler {
                     }
                 }
                 FixKind::Hi20 | FixKind::Lo12I | FixKind::Lo12S => {
+                    let absref = abs_sym_expr_ref(&f.expr, &self.symbols);
                     match &target {
                         Target::Sym { name, addend, .. } => {
                             let ty = match f.kind {
@@ -2160,28 +2189,44 @@ impl Assembler {
                             });
                         }
                         Target::Const(v) => {
-                            let o = f.off as usize;
-                            if o + 4 > self.sections[f.sec].data.len() {
-                                return Err(self.err("fixup offset out of range"));
+                            if let Some((sname, sadd)) = &absref {
+                                let ty = match f.kind {
+                                    FixKind::Hi20 => R_RISCV_HI20,
+                                    FixKind::Lo12I => R_RISCV_LO12_I,
+                                    FixKind::Lo12S => R_RISCV_LO12_S,
+                                    _ => unreachable!(),
+                                };
+                                prelocs.push(PendingReloc {
+                                    section: f.sec,
+                                    offset: f.off,
+                                    ty,
+                                    sym_name: sname.clone(),
+                                    addend: *sadd,
+                                });
+                            } else {
+                                let o = f.off as usize;
+                                if o + 4 > self.sections[f.sec].data.len() {
+                                    return Err(self.err("fixup offset out of range"));
+                                }
+                                let old = u32::from_le_bytes(
+                                    self.sections[f.sec].data[o..o + 4].try_into().unwrap(),
+                                );
+                                let w = match f.kind {
+                                    FixKind::Hi20 => {
+                                        let hi = ((*v + 0x800) >> 12) as u32 & 0xfffff;
+                                        (old & 0xfff) | (hi << 12)
+                                    }
+                                    FixKind::Lo12I => (old & !(0xfffu32 << 20)) | (((*v as u32) & 0xfff) << 20),
+                                    FixKind::Lo12S => {
+                                        let u = *v as u32;
+                                        (old & !((0x7fu32 << 25) | (0x1fu32 << 7)))
+                                            | (((u >> 5) & 0x7f) << 25)
+                                            | ((u & 0x1f) << 7)
+                                    }
+                                    _ => unreachable!(),
+                                };
+                                write_word(&mut self, f.off, w)?;
                             }
-                            let old = u32::from_le_bytes(
-                                self.sections[f.sec].data[o..o + 4].try_into().unwrap(),
-                            );
-                            let w = match f.kind {
-                                FixKind::Hi20 => {
-                                    let hi = ((*v + 0x800) >> 12) as u32 & 0xfffff;
-                                    (old & 0xfff) | (hi << 12)
-                                }
-                                FixKind::Lo12I => (old & !(0xfffu32 << 20)) | (((*v as u32) & 0xfff) << 20),
-                                FixKind::Lo12S => {
-                                    let u = *v as u32;
-                                    (old & !((0x7fu32 << 25) | (0x1fu32 << 7)))
-                                        | (((u >> 5) & 0x7f) << 25)
-                                        | ((u & 0x1f) << 7)
-                                }
-                                _ => unreachable!(),
-                            };
-                            write_word(&mut self, f.off, w)?;
                         }
                     }
                 }
@@ -2208,7 +2253,17 @@ impl Assembler {
                             addend: *off as i64 + *addend,
                         }),
                         Target::Const(_) => {
-                            return Err(self.err("PC-relative relocation modifier requires a symbol"));
+                            if let Some((sname, sadd)) = abs_sym_expr_ref(&f.expr, &self.symbols) {
+                                prelocs.push(PendingReloc {
+                                    section: f.sec,
+                                    offset: f.off,
+                                    ty,
+                                    sym_name: sname,
+                                    addend: sadd,
+                                });
+                            } else {
+                                return Err(self.err("PC-relative relocation modifier requires a symbol"));
+                            }
                         }
                     }
                 }
@@ -2589,4 +2644,245 @@ pub(super) fn li_words(rd: u8, v: i64, slots: usize) -> Vec<u32> {
         out.push(0x0000_0013);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elf::parse_elf;
+
+    fn asm(text: &str) -> Vec<u8> {
+        assemble_text(text, "test.s").expect("assemble")
+    }
+
+    fn text_bytes(text: &str) -> Vec<u8> {
+        let bytes = asm(text);
+        let elf = parse_elf(&bytes).expect("parse elf");
+        assert_eq!(elf.machine, 243);
+        assert!(elf.is64);
+        elf.sections
+            .iter()
+            .find(|s| s.name == ".text")
+            .map(|s| s.data.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn encodes_instructions_like_gnu_as() {
+        // Expected words from GNU as for the equivalent instruction list.
+        let bytes = text_bytes(
+            "\t.text\n\
+             \tadd a0,a1,a2\n\
+             \tsub a0,a1,a2\n\
+             \tsra a0,a1,a2\n\
+             \tmul a0,a1,a2\n\
+             \tdivu a0,a1,a2\n\
+             \taddi a0,a1,-123\n\
+             \tslli a0,a1,37\n\
+             \tld a0,-123(a1)\n\
+             \tsd a0,-123(a1)\n\
+             \tjalr a0,a1,-123\n\
+             \tlui a0,0x12345\n\
+             \tauipc a0,0x12345\n\
+             \tfadd.d f0,f1,f2\n\
+             \tfcvt.w.d a0,f1\n\
+             \tfmv.x.w a0,f1\n\
+             \tfeq.s a0,f1,f2\n\
+             \tfmadd.d f0,f1,f2,f3\n\
+             \tamoadd.d.aqrl a0,a2,(a1)\n\
+             \tlr.d a0,(a1)\n\
+             \tcsrrw a0,0x300,a1\n\
+             \tfence rw,rw\n\
+             \tecall\n",
+        );
+        let mut words = Vec::new();
+        for chunk in bytes.chunks_exact(4) {
+            words.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let expected: Vec<u32> = vec![
+            0x00c58533, // add
+            0x40c58533, // sub
+            0x40c5d533, // sra
+            0x02c58533, // mul
+            0x02c5d533, // divu
+            0xf8558513, // addi
+            0x02559513, // slli
+            0xf855b503, // ld
+            0xf8a5b2a3, // sd
+            0xf8558567, // jalr
+            0x12345537, // lui
+            0x12345517, // auipc
+            0x0220f053, // fadd.d
+            0xc200f553, // fcvt.w.d
+            0xe0008553, // fmv.x.w
+            0xa020a553, // feq.s
+            0x1a20f043, // fmadd.d
+            0x06c5b52f, // amoadd.d.aqrl
+            0x1005b52f, // lr.d
+            0x30059573, // csrrw
+            0x0330000f, // fence rw,rw
+            0x00000073, // ecall
+        ];
+        assert_eq!(words, expected);
+    }
+
+    #[test]
+    fn branches_and_labels_resolve_locally() {
+        let b = text_bytes(
+            "\t.text\n\
+             \t.Lstart:\n\
+             \tbeq a0, a1, .Ldone\n\
+             \tbne a0, a1, .Lstart\n\
+             \tj .Ldone\n\
+             \t.Ldone:\n\
+             \tret\n",
+        );
+        assert_eq!(b.len(), 16);
+        let w = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        // beq a0,a1,+12 (to done)
+        assert_eq!(w(0), crate::riscv64::isa::b_type(OPCODE_BRANCH, 0, 10, 11, 12));
+        // bne a0,a1,-4 (back to start)
+        assert_eq!(w(1), crate::riscv64::isa::b_type(OPCODE_BRANCH, 1, 10, 11, -4));
+        // j +4
+        assert_eq!(w(2), crate::riscv64::isa::j_type(OPCODE_JAL, 0, 4));
+        assert_eq!(w(3), 0x0000_8067); // ret
+    }
+
+    #[test]
+    fn data_layout_relsyms_and_flags() {
+        let bytes = asm(
+            "\t.data\n\
+             \t.globl gvar\n\
+             \t.type gvar, @object\n\
+             gvar:\n\
+             \t.8byte ext+8\n\
+             \t.4byte ext\n\
+             \t.byte 1,2,3\n\
+             \t.p2align 3\n\
+             loc:\n\
+             \t.zero 4\n\
+             \t.set absval, 42\n\
+             \t.weak wfn\n\
+             \t.set wfn, gvar\n\
+             \t.section .mysec,\"aw\",@progbits\n\
+             \t.4byte loc-gvar\n",
+        );
+        let eflags = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+        assert_eq!(eflags, 4);
+        let elf = parse_elf(&bytes).unwrap();
+        let data = elf.sections.iter().find(|s| s.name == ".data").unwrap();
+        assert_eq!(&data.data[0..12], &[0u8; 12]); // reloc targets zeroed
+        assert_eq!(&data.data[12..15], &[1, 2, 3]);
+        // loc aligned to 8 bytes after 15 -> offset 16
+        let gvar = elf.symbols.iter().find(|s| s.name == "gvar").unwrap();
+        assert_eq!(gvar.value, 0);
+        assert_eq!(gvar.size, 0);
+        assert_eq!(gvar.bind(), STB_GLOBAL);
+        let loc = elf.symbols.iter().find(|s| s.name == "loc").unwrap();
+        assert_eq!(loc.value, 16);
+        assert_eq!(loc.bind(), STB_LOCAL);
+        let absval = elf.symbols.iter().find(|s| s.name == "absval").unwrap();
+        assert_eq!(absval.shndx, 0xfff1);
+        assert_eq!(absval.value, 42);
+        let wfn = elf.symbols.iter().find(|s| s.name == "wfn").unwrap();
+        assert_eq!(wfn.bind(), STB_WEAK);
+        assert_eq!(wfn.value, 0);
+        let rel_types: Vec<(u32, i64)> = elf
+            .relocs
+            .iter()
+            .filter(|r| elf.sections[r.section].name == ".data")
+            .map(|r| (r.ty, r.addend))
+            .collect();
+        assert_eq!(rel_types, vec![(R_RISCV_64, 8), (R_RISCV_32, 0)]);
+        let mysec = elf.sections.iter().find(|s| s.name == ".mysec").unwrap();
+        assert_eq!(mysec.data.len(), 4);
+        assert_eq!(mysec.data, 16u32.to_le_bytes()); // loc - gvar resolved
+    }
+
+    #[test]
+    fn pcrel_call_and_la_relocations() {
+        let bytes = asm(
+            "\t.text\n\
+             .Lla0:\n\
+             \tauipc a0, %pcrel_hi(sym+4)\n\
+             \taddi a0, a0, %pcrel_lo(.Lla0)\n\
+             \tauipc a1, %got_pcrel_hi(sym)\n\
+             \tld a1, %pcrel_lo(.Lla1)(a1)\n\
+             .Lla1:\n\
+             \tcall extfn\n\
+             \ttail extfn\n\
+             \tlui a2, %hi(sym)\n\
+             \taddi a2, a2, %lo(sym)\n\
+             \tsw a2, %lo(sym)(a3)\n",
+        );
+        let elf = parse_elf(&bytes).unwrap();
+        let mut types: Vec<u32> = elf
+            .relocs
+            .iter()
+            .filter(|r| elf.sections[r.section].name == ".text")
+            .map(|r| r.ty)
+            .collect();
+        types.sort();
+        for t in [
+            R_RISCV_PCREL_HI20,
+            R_RISCV_PCREL_LO12_I,
+            R_RISCV_GOT_HI20,
+            R_RISCV_CALL_PLT,
+            R_RISCV_HI20,
+            R_RISCV_LO12_I,
+            R_RISCV_LO12_S,
+        ] {
+            assert!(types.contains(&t), "missing relocation type {}", t);
+        }
+        // PCREL_HI20 addend for sym+4
+        let hi = elf
+            .relocs
+            .iter()
+            .find(|r| r.ty == R_RISCV_PCREL_HI20)
+            .unwrap();
+        assert_eq!(hi.addend, 4);
+        // LO12 references local label at the auipc
+        let lo = elf
+            .relocs
+            .iter()
+            .find(|r| r.ty == R_RISCV_PCREL_LO12_I)
+            .unwrap();
+        let lsym = &elf.symbols[lo.sym];
+        assert_eq!(lsym.name, ".Lla0");
+        assert_eq!(lsym.value, 0);
+    }
+
+    #[test]
+    fn pseudo_li_and_64bit_constant() {
+        let bytes = text_bytes("\t.text\n\tli a0, 5\n\tli a1, 0x12345678\n\tli a2, 0x123456789abcdef0\n");
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(words[0], 0x00500513); // addi a0,zero,5
+        assert_eq!(words[1], 0x123455b7); // lui a1,0x12345
+        assert_eq!(words[2], 0x6785859b); // addiw a1,a1,1656
+        // 64-bit sequence has 11 instructions
+        assert_eq!(words.len(), 3 + 11);
+    }
+
+    #[test]
+    fn va_and_global_sections() {
+        let bytes = asm(
+            "\t.bss\n\
+             \t.globl bvar\n\
+             \t.type bvar, @object\n\
+             bvar:\n\
+             \t.zero 16\n\
+             \t.section .rodata,\"a\",@progbits\n\
+             cro:\n\
+             \t.ascii \"hi\\0\"\n",
+        );
+        let elf = parse_elf(&bytes).unwrap();
+        let bss = elf.sections.iter().find(|s| s.name == ".bss").unwrap();
+        assert_eq!(bss.ty, SHT_NOBITS);
+        assert_eq!(bss.data.len(), 16);
+        let ro = elf.sections.iter().find(|s| s.name == ".rodata").unwrap();
+        assert_eq!(&ro.data[..3], b"hi\0");
+    }
 }
