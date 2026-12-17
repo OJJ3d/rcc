@@ -701,6 +701,57 @@ impl<'a> Lowerer<'a> {
                 let z = self.const_int(0, Type::int(32, true), span);
                 (z, Type::int(32, true))
             }
+            "assume_aligned" => {
+                if args.is_empty() {
+                    let z = self.const_int(0, self.ptr_uint_ty(), span);
+                    return (z, self.ptr_uint_ty());
+                }
+                let (v, t) = self.eval_expr(&args[0]);
+                let rty = if t.is_pointer() { t.clone() } else { Type::ptr(Type::void()) };
+                let pv = self.convert(v, &t, &rty, span);
+                if args.len() >= 3 {
+                    if let Some(off) = self.const_int_of(&args[2]) {
+                        if off != 0 {
+                            let r = self.ptr_add_offset(pv, off as i64, rty.clone(), span);
+                            return (r, rty);
+                        }
+                    }
+                }
+                (pv, rty)
+            }
+            "isgreater" | "isgreaterequal" | "isless" | "islessequal" | "islessgreater" | "isunordered" => {
+                let ity = Type::int(32, true);
+                if args.len() < 2 {
+                    let z = self.const_int(0, ity.clone(), span);
+                    return (z, ity);
+                }
+                let (av, at) = self.eval_expr(&args[0]);
+                let (bv, bt) = self.eval_expr(&args[1]);
+                let ct = usual_arith_type(&at, &bt, &self.model);
+                let a2 = self.convert(av, &at, &ct, span);
+                let b2 = self.convert(bv, &bt, &ct, span);
+                let v = match key {
+                    "isgreater" => self.emit(InstrKind::BinOp(BinOp::Gt, a2, b2), ity.clone(), span),
+                    "isgreaterequal" => self.emit(InstrKind::BinOp(BinOp::Ge, a2, b2), ity.clone(), span),
+                    "isless" => self.emit(InstrKind::BinOp(BinOp::Lt, a2, b2), ity.clone(), span),
+                    "islessequal" => self.emit(InstrKind::BinOp(BinOp::Le, a2, b2), ity.clone(), span),
+                    "islessgreater" => {
+                        let lt = self.emit(InstrKind::BinOp(BinOp::Lt, a2, b2), ity.clone(), span);
+                        let gt = self.emit(InstrKind::BinOp(BinOp::Gt, a2, b2), ity.clone(), span);
+                        self.emit(InstrKind::BinOp(BinOp::BitOr, lt, gt), ity.clone(), span)
+                    }
+                    _ => {
+                        let na = self.emit(InstrKind::BinOp(BinOp::Ne, a2, a2), ity.clone(), span);
+                        let nb = self.emit(InstrKind::BinOp(BinOp::Ne, b2, b2), ity.clone(), span);
+                        self.emit(InstrKind::BinOp(BinOp::BitOr, na, nb), ity.clone(), span)
+                    }
+                };
+                (v, ity)
+            }
+            "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128"
+            | "ia32_aesimc128" | "ia32_aeskeygenassist128" | "ia32_pclmulqdq128" => {
+                self.eval_x86_vec_builtin(key, args, span)
+            }
             k if k.ends_with("_overflow") || k.ends_with("_overflow_p") => self.eval_overflow(k, args, span),
             _ => {
                 // ordinary libcall under the stripped name
@@ -723,6 +774,73 @@ impl<'a> Lowerer<'a> {
                 (c, ret_ty)
             }
         }
+    }
+
+    pub(super) fn eval_x86_vec_builtin(&mut self, key: &str, args: &[Expr], span: Span) -> (ValueId, Type) {
+        // x86 SSE/AES/PCLMUL vector intrinsics lowered to memory-backed
+        // inline asm so the 16-byte operands never go through the scalar
+        // register-constraint paths: each arg is stored in a stack temp and
+        // the template loads/operates/stores with explicit XMM registers.
+        let default_vty = Type::vector(Type::int(64, false), 2, 16);
+        let imm_arg: Option<Expr> = if key == "ia32_pclmulqdq128" {
+            args.get(2).cloned()
+        } else if key == "ia32_aeskeygenassist128" {
+            args.get(1).cloned()
+        } else {
+            None
+        };
+        let vec_args: Vec<&Expr> = match key {
+            "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128" | "ia32_pclmulqdq128" => args.iter().take(2).collect(),
+            _ => args.iter().take(1).collect(),
+        };
+        let mut vty = default_vty.clone();
+        let mut arg_vals: Vec<(ValueId, Type)> = Vec::new();
+        for e in &vec_args {
+            let (v, t) = self.eval_expr(e);
+            let nt = if self.norm(&t).is_vector { self.norm(&t) } else { default_vty.clone() };
+            if arg_vals.is_empty() { vty = nt.clone(); }
+            let cv = self.convert(v, &t, &nt, span);
+            arg_vals.push((cv, nt));
+        }
+        let mut ptrs: Vec<ValueId> = Vec::new();
+        for (v, t) in &arg_vals {
+            let p = self.alloca_temp(t, span);
+            self.store_val(p, *v, t, span);
+            ptrs.push(p);
+        }
+        let out = self.alloca_temp(&vty, span);
+        ptrs.push(out);
+        let imm: i64 = imm_arg.as_ref().and_then(|e| self.const_int_of(e)).unwrap_or(0) as i64;
+        let template = match key {
+            "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128" => {
+                let ins = match key {
+                    "ia32_aesdec128" => "aesdec",
+                    "ia32_aesdeclast128" => "aesdeclast",
+                    "ia32_aesenc128" => "aesenc",
+                    _ => "aesenclast",
+                };
+                format!("movups %0, %%xmm0\n\tmovups %1, %%xmm1\n\t{} %%xmm1, %%xmm0\n\tmovups %%xmm0, %2", ins)
+            }
+            "ia32_aesimc128" => "movups %0, %%xmm0\n\taesimc %%xmm0, %%xmm0\n\tmovups %%xmm0, %1".to_string(),
+            "ia32_aeskeygenassist128" => format!("movups %0, %%xmm0\n\taeskeygenassist ${}, %%xmm0, %%xmm0\n\tmovups %%xmm0, %1", imm),
+            "ia32_pclmulqdq128" => format!("movups %0, %%xmm0\n\tmovups %1, %%xmm1\n\tpclmulqdq ${}, %%xmm1, %%xmm0\n\tmovups %%xmm0, %2", imm),
+            _ => String::new(),
+        };
+        let inputs: Vec<(String, Option<String>, ValueId)> =
+            ptrs.iter().map(|p| ("m".to_string(), None, *p)).collect();
+        self.emit(
+            InstrKind::InlineAsm {
+                template,
+                outputs: Vec::new(),
+                inputs,
+                clobbers: vec!["xmm0".to_string(), "xmm1".to_string()],
+                volatile_: true,
+                targets: Vec::new(),
+            },
+            Type::void(),
+            span,
+        );
+        self.load_val(out, &vty, span)
     }
 
     pub(super) fn eval_overflow(&mut self, key: &str, args: &[Expr], span: Span) -> (ValueId, Type) {
@@ -1004,6 +1122,9 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn sync_builtin_impl(&mut self, base: &str, args: &[Expr], span: Span) -> Option<(ValueId, Type)> {
+        // GCC's sized __sync_* forms carry a byte-size suffix
+        // (e.g. __sync_val_compare_and_swap_16 for 16-byte operands).
+        let base = base.strip_suffix("_16").unwrap_or(base);
         match base {
             "synchronize" => {
                 let v = self.emit(InstrKind::Fence { order: AtomicOrder::SeqCst }, Type::void(), span);
@@ -1178,7 +1299,9 @@ impl<'a> Lowerer<'a> {
             span,
         );
         for (i, oty) in out_tys.iter().enumerate() {
-            if oty.is_array() || oty.is_void() || temps[i] == out_addrs[i] {
+            // Vector types are represented as Array but, unlike C arrays,
+            // are values and must be copied back from the output temp.
+            if (oty.is_array() && !oty.is_vector) || oty.is_void() || temps[i] == out_addrs[i] {
                 continue;
             }
             let (v, _) = self.load_val(temps[i], oty, span);

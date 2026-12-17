@@ -342,11 +342,15 @@ impl<'a> FnGen<'a> {
                 match d.kind {
                     Kind::Xmm => {
                         let vty = self.val_ty_of(vid);
-                        if vty.is_float() {
+                        let vsz = ty_size(&vty, self.ctx.model, self.ctx.structs);
+                        if vsz == 16 {
+                            self.emit("movups", 0, vec![self.home_op(vid), Operand::Reg(r)]);
+                        } else if vty.is_float() {
                             self.load_float_val(vid, r);
                         } else {
-                            self.load_val(vid, Reg::RAX, opsize_ty(&vty, self.ctx.model, self.ctx.structs));
-                            if opsize_ty(&vty, self.ctx.model, self.ctx.structs) == 4 { self.emit("movd", 0, vec![Operand::Reg(Reg::RAX), Operand::Reg(r)]); }
+                            let w = opsize_ty(&vty, self.ctx.model, self.ctx.structs);
+                            self.load_val(vid, Reg::RAX, w);
+                            if w == 4 { self.emit("movd", 0, vec![Operand::Reg(Reg::RAX), Operand::Reg(r)]); }
                             else { self.emit("movq", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(r)]); }
                         }
                     }
@@ -393,7 +397,17 @@ impl<'a> FnGen<'a> {
             }
             if let Some(vid) = init_val {
                 match d.kind {
-                    Kind::Xmm => { let vty = self.val_ty_of(vid); if vty.is_float() { self.load_float_val(vid, target_reg); } else { self.load_val(vid, target_reg, opsize_ty(&vty, self.ctx.model, self.ctx.structs)); } }
+                    Kind::Xmm => {
+                        let vty = self.val_ty_of(vid);
+                        let vsz = ty_size(&vty, self.ctx.model, self.ctx.structs);
+                        if vsz == 16 {
+                            self.emit("movups", 0, vec![self.home_op(vid), Operand::Reg(target_reg)]);
+                        } else if vty.is_float() {
+                            self.load_float_val(vid, target_reg);
+                        } else {
+                            self.load_val(vid, target_reg, opsize_ty(&vty, self.ctx.model, self.ctx.structs));
+                        }
+                    }
                     Kind::St => { let vty = self.val_ty_of(vid); let (op, sz) = match float_bits(&vty) { Some(32) => ("fld", 4u8), Some(80) => ("fldt", 0u8), _ => ("fld", 8u8) }; self.emit(op, sz, vec![self.home_op(vid)]); }
                     Kind::Imm => {}
                     Kind::Mem => {}
@@ -404,13 +418,23 @@ impl<'a> FnGen<'a> {
                 match d.kind {
                     Kind::Mem => {}
                     Kind::Xmm => {
+                        let pty = self.pointee_ty(tp).unwrap_or_else(|| Type::float_ty(64));
+                        let psz = ty_size(&pty, self.ctx.model, self.ctx.structs);
                         if let Some(disp) = self.alloca_storage.get(&tp.0).copied() {
-                            let pty = self.pointee_ty(tp).unwrap_or_else(|| Type::float_ty(64));
-                            let op = if float_bits(&pty) == Some(32) { "movss" } else { "movsd" };
-                            self.emit(op, 0, vec![mem_rbp(disp), Operand::Reg(target_reg)]);
+                            if psz == 16 {
+                                self.emit("movups", 0, vec![mem_rbp(disp), Operand::Reg(target_reg)]);
+                            } else {
+                                let op = if float_bits(&pty) == Some(32) { "movss" } else { "movsd" };
+                                self.emit(op, 0, vec![mem_rbp(disp), Operand::Reg(target_reg)]);
+                            }
                         } else {
                             self.load_val(tp, Reg::RAX, self.ptr_sz as u8);
-                            self.emit("movsd", 0, vec![mem_reg(Reg::RAX, 0), Operand::Reg(target_reg)]);
+                            if psz == 16 {
+                                self.emit("movups", 0, vec![mem_reg(Reg::RAX, 0), Operand::Reg(target_reg)]);
+                            } else {
+                                let op = if float_bits(&pty) == Some(32) { "movss" } else { "movsd" };
+                                self.emit(op, 0, vec![mem_reg(Reg::RAX, 0), Operand::Reg(target_reg)]);
+                            }
                         }
                     }
                     _ => {
@@ -461,14 +485,23 @@ impl<'a> FnGen<'a> {
                     self.emit(op, sz, vec![mem_reg(scratch, 0)]);
                 }
             } else if d.kind == Kind::Xmm {
+                let osz = ty_size(&oty, self.ctx.model, self.ctx.structs);
                 if let Some(disp) = self.alloca_storage.get(&tp.0).copied() {
-                    let op = if float_bits(&oty) == Some(32) { "movss" } else { "movsd" };
-                    self.emit(op, 0, vec![Operand::Reg(r), mem_rbp(disp)]);
+                    if osz == 16 {
+                        self.emit("movups", 0, vec![Operand::Reg(r), mem_rbp(disp)]);
+                    } else {
+                        let op = if float_bits(&oty) == Some(32) { "movss" } else { "movsd" };
+                        self.emit(op, 0, vec![Operand::Reg(r), mem_rbp(disp)]);
+                    }
                 } else {
                     let scratch = if r == Reg::RAX { Reg::RCX } else { Reg::RAX };
                     self.load_val(tp, scratch, self.ptr_sz as u8);
-                    let op = if float_bits(&oty) == Some(32) { "movss" } else { "movsd" };
-                    self.emit(op, 0, vec![Operand::Reg(r), mem_reg(scratch, 0)]);
+                    if osz == 16 {
+                        self.emit("movups", 0, vec![Operand::Reg(r), mem_reg(scratch, 0)]);
+                    } else {
+                        let op = if float_bits(&oty) == Some(32) { "movss" } else { "movsd" };
+                        self.emit(op, 0, vec![Operand::Reg(r), mem_reg(scratch, 0)]);
+                    }
                 }
             } else {
                 let w = opsize_ty(&oty, self.ctx.model, self.ctx.structs);

@@ -462,7 +462,13 @@ pub fn align_of(ty: &Type, model: &DataModel, structs: &StructTable) -> usize {
     match &ty.kind {
         TypeKind::Void => 1,
         TypeKind::Bool => 1,
-        TypeKind::Int { bits, .. } => ((*bits as usize) / 8).min(model.ptr_size.max(1)),
+        TypeKind::Int { bits, .. } => {
+            if *bits == 128 && model.is64() {
+                16
+            } else {
+                ((*bits as usize) / 8).min(model.ptr_size.max(1))
+            }
+        }
         TypeKind::Float { bits } => match bits {
             32 => 4,
             64 => if model.is64() { 8 } else { 4 },

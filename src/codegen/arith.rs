@@ -1154,6 +1154,31 @@ impl<'a> FnGen<'a> {
 
     pub(super) fn gen_atomic_cmpxchg(&mut self, ptr: ValueId, expected_ptr: ValueId, new_val: ValueId, id: ValueId, rty: &Type) {
         let w = self.pointee_size(ptr, rty);
+        if self.is64 && w == 16 {
+            // 16-byte compare-exchange via CMPXCHG16B: compare RDX:RAX with
+            // [ptr], store RCX:RBX on success, load [ptr] into RDX:RAX on
+            // failure (written back to *expected_ptr).
+            let fail_lbl = self.new_label("cxfail");
+            let done_lbl = self.new_label("cxdone");
+            self.load_val(ptr, Reg::RSI, 8);
+            self.load_val(expected_ptr, Reg::R10, 8);
+            self.emit("mov", 8, vec![mem_reg(Reg::R10, 0), Operand::Reg(Reg::RAX)]);
+            self.emit("mov", 8, vec![mem_reg(Reg::R10, 8), Operand::Reg(Reg::RDX)]);
+            self.emit("mov", 8, vec![self.home_off_op(new_val, 0), Operand::Reg(Reg::RBX)]);
+            self.emit("mov", 8, vec![self.home_off_op(new_val, 8), Operand::Reg(Reg::RCX)]);
+            self.emitp("cmpxchg16b", vec!["lock".to_string()], 0, vec![mem_reg(Reg::RSI, 0)]);
+            self.jcc("jne", &fail_lbl);
+            self.load_imm(Reg::RCX, 1, 4);
+            self.store_val(id, Reg::RCX, 4);
+            self.jmp(&done_lbl);
+            self.items.push(AsmItem::Label(fail_lbl));
+            self.emit("mov", 8, vec![Operand::Reg(Reg::RAX), mem_reg(Reg::R10, 0)]);
+            self.emit("mov", 8, vec![Operand::Reg(Reg::RDX), mem_reg(Reg::R10, 8)]);
+            self.load_imm(Reg::RCX, 0, 4);
+            self.store_val(id, Reg::RCX, 4);
+            self.items.push(AsmItem::Label(done_lbl));
+            return;
+        }
         let ww = opsize_of_size(w.max(1)).min(self.ptr_sz as u8);
         let rw = opsize_ty(rty, self.ctx.model, self.ctx.structs).min(self.ptr_sz as u8);
         let (ptr_reg, new_reg, tmp_reg): (Reg, Reg, Reg) = if self.is64 { (Reg::RSI, Reg::RDX, Reg::R10) } else { (Reg::RDX, Reg::RCX, Reg::RCX) };

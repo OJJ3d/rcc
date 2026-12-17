@@ -1719,7 +1719,8 @@ pub(super) fn try_sse(insn: &Insn, norm: &Norm, ctx: Ctx) -> Option<Result<(Vec<
             "movlhps", "movhlps", "movddup", "movsldup", "movshdup", "shufps", "shufpd", "unpcklps", "unpckhps",
             "unpcklpd", "unpckhpd", "haddps", "hsubps", "haddpd", "hsubpd", "pshufd", "pshufhw", "pshuflw", "pshufw",
             "pinsrb", "pinsrw", "pinsrd", "pinsrq", "pextrb", "pextrw", "pextrd", "pextrq", "pmulld", "pmulhrsw",
-            "movntdqa", "unpcklqdq", "unpckhqdq"].contains(&base)
+            "movntdqa", "unpcklqdq", "unpckhqdq",
+            "aesdec", "aesdeclast", "aesenc", "aesenclast", "aesimc", "aeskeygenassist", "pclmulqdq"].contains(&base)
         || (base.starts_with("cmp") && (base.ends_with("ps") || base.ends_with("pd") || base.ends_with("ss") || base.ends_with("sd")));
     if !is_sse { return None; }
     let mut out: Vec<u8> = Vec::new(); let mut pp: Vec<PPart> = Vec::new();
@@ -1790,6 +1791,24 @@ pub(super) fn try_sse(insn: &Insn, norm: &Norm, ctx: Ctx) -> Option<Result<(Vec<
                     "pmulld" => &[0x0F, 0x38, 0x40], _ => &[0x0F, 0x38, 0x00],
                 };
                 emit_rm_op(&mut out, &mut pp, insn, norm, ctx, Some(0x66), 4, Some((1, dr)), 0, opcode, None)?;
+                return Ok(());
+            }
+            "aesdec" | "aesdeclast" | "aesenc" | "aesenclast" | "aesimc" => {
+                if insn.args.len() != 2 { return Err(err()); }
+                let dr = op_reg(&insn.args[1]).ok_or_else(err)?;
+                let opb: u8 = match base {
+                    "aesimc" => 0xDB, "aesenc" => 0xDC, "aesenclast" => 0xDD,
+                    "aesdec" => 0xDE, _ => 0xDF,
+                };
+                emit_rm_op(&mut out, &mut pp, insn, norm, ctx, Some(0x66), 4, Some((1, dr)), 0, &[0x0F, 0x38, opb], None)?;
+                return Ok(());
+            }
+            "aeskeygenassist" | "pclmulqdq" => {
+                if insn.args.len() != 3 { return Err(err()); }
+                let dr = op_reg(&insn.args[2]).ok_or_else(err)?;
+                let opb: u8 = if base == "pclmulqdq" { 0x44 } else { 0xDF };
+                emit_rm_op(&mut out, &mut pp, insn, norm, ctx, Some(0x66), 4, Some((2, dr)), 1, &[0x0F, 0x3A, opb], None)?;
+                imm_bytes(&mut out, &mut pp, &insn.args[0], 1, FixKind::Abs8, FixKind::Pc8)?;
                 return Ok(());
             }
             "ucomiss" | "comiss" | "ucomisd" | "comisd" => {
