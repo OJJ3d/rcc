@@ -278,7 +278,7 @@ pub struct AsmProgram {
 }
 
 #[derive(Clone, Debug)]
-pub struct SectionInfo { pub name: String, pub index: usize, pub size: u64, pub align: u64 }
+pub struct SectionInfo { pub name: String, pub index: usize, pub size: u64 }
 
 #[derive(Clone, Debug)]
 pub struct SymbolInfo { pub name: String, pub section: String, pub offset: u64, pub size: u64, pub is_func: bool }
@@ -509,7 +509,7 @@ impl Core {
                 AsmItem::Instr(insn) => {
                     let sec = self.ensure_cur();
                     let off = self.cur_off();
-                    let (bytes, mut pends) = encode_insn(insn, self.ctx())?;
+                    let (bytes, pends) = encode_insn(insn, self.ctx())?;
                     for p in pends { self.pendings.push(Pending { sec, instr_off: off, instr_len: bytes.len(),
                         pos: p.pos, size: p.size, kind: p.kind, sym: p.sym, add: p.add, pc_start: p.pc_start, data_pc: false }); }
                     self.secs[sec].data.extend_from_slice(&bytes);
@@ -909,7 +909,7 @@ fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<String>) ->
         symbols.push(ObjSymbol::new("", STB_LOCAL, STT_SECTION, Shndx::Index(i), 0, 0));
     }
     let mut final_idx: HashMap<String, usize> = HashMap::new();
-    let mut emit_builder = |b: &SymB, symbols: &mut Vec<ObjSymbol>, final_idx: &mut HashMap<String, usize>| {
+    let emit_builder = |b: &SymB, symbols: &mut Vec<ObjSymbol>, final_idx: &mut HashMap<String, usize>| {
         final_idx.insert(b.name.clone(), symbols.len());
         symbols.push(ObjSymbol { name: b.name.clone(), info: (b.bind << 4) | (b.ty & 0xf), other: b.other,
                                  shndx: b.shndx.clone(), value: b.value, size: b.size });
@@ -1056,7 +1056,7 @@ fn assemble_core(prog: &AsmProgram, arch: Arch, nobits_over: HashSet<String>) ->
     }
     let mut info = AssemblyInfo::default();
     for (i, s) in core.secs.iter().enumerate() {
-        info.sections.push(SectionInfo { name: s.name.clone(), index: i, size: s.data.len() as u64, align: s.align });
+        info.sections.push(SectionInfo { name: s.name.clone(), index: i, size: s.data.len() as u64 });
     }
     for b in &builders {
         if b.bind == STB_LOCAL { continue; }
@@ -1406,10 +1406,6 @@ fn emit_rm(out: &mut Vec<u8>, pparts: &mut Vec<PPart>, plan: &RmPlan, reg_field:
     out.extend_from_slice(&plan.disp);
 }
 
-fn rm_seg(insn: &Insn, idx: usize) -> u8 {
-    match insn.args.get(idx) { Some(op) => to_mem(op).map(|m| m.seg).unwrap_or(0), None => 0 }
-}
-
 fn op16_for(norm: &Norm, sz: u8) -> bool {
     // In a 16-bit code segment the hardware default operand size is 16,
     // so 32-bit operands need a 0x66 prefix. In 32/64-bit modes the 0x66
@@ -1547,7 +1543,7 @@ fn try_string_ops(insn: &Insn, norm: &Norm, ctx: Ctx) -> Option<Result<(Vec<u8>,
         "ins" => Some((0x6C, 0x6D)), "outs" => Some((0x6E, 0x6F)),
         _ => None,
     };
-    let mut out: Vec<u8> = Vec::new(); let mut pp: Vec<PPart> = Vec::new();
+    let mut out: Vec<u8> = Vec::new(); let pp: Vec<PPart> = Vec::new();
     if full == "xlat" || full == "xlatb" {
         emit_start(&mut out, norm, 0, None, false, false, false, None, false, ctx);
         out.push(0xD7);
@@ -3576,7 +3572,7 @@ fn tokenize_expr(s: &str) -> Result<(Vec<Tok>, RelocHint), String> {
                     let h = match word.as_str() {
                         "GOTPCREL" | "GOTPCRELX" | "GOT" | "GOTTPOFF" | "TLSGD" | "TLSLD" | "TLSDESC" => RelocHint::GotPcRel,
                         "PLT" => RelocHint::Plt,
-                        "GOTOFF" | "GOTTPOFF" => RelocHint::Gotoff,
+                        "GOTOFF" => RelocHint::Gotoff,
                         _ => RelocHint::None,
                     };
                     if hint == RelocHint::None { hint = if word == "GOTOFF" { RelocHint::Gotoff } else { h }; }
@@ -4643,7 +4639,7 @@ fn parse_mnemonic_token(w: &str) -> (String, Option<u8>) {
     if w.len() == 6 && (w.starts_with("movz") || w.starts_with("movs")) {
         let b1 = w.as_bytes()[4] as char;
         let b2 = w.as_bytes()[5] as char;
-        if (b1 == 'b' || b1 == 'w') {
+        if b1 == 'b' || b1 == 'w' {
             if let Some(dsz) = suffix_size(b2) {
                 // movsbl/movsbq/movswl collide with the movsb/movsw string
                 // opcodes if reduced to their first five letters; keep the
@@ -5086,7 +5082,7 @@ impl TextParser {
             _ => {}
         }
         let mut cur: &str = stmt;
-        let mut cur_owned = String::new();
+        let cur_owned: String;
         let mn_word: String;
         loop {
             let (w, rest) = take_token(cur);
@@ -5272,7 +5268,7 @@ impl TextParser {
     fn handle_directive(&mut self, stmt: &str) -> Result<(), String> {
         let (dtok, rest) = take_token(stmt);
         let mut name = dtok.to_lowercase();
-        let mut args_owned: String;
+        let args_owned: String;
         let mut args = rest.trim();
         // GAS accepts directive names glued to their first argument token
         // (e.g. `.byte0xf2` in kernel extable templates). Split longest

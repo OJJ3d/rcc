@@ -89,16 +89,12 @@ impl Type {
     pub fn int_r(bits: u32, signed: bool, rank: u32) -> Self {
         t(TypeKind::Int { bits, signed, rank })
     }
-    pub fn rank(&self) -> u32 {
-        match &self.kind { TypeKind::Int { rank, .. } => *rank, _ => 0 }
-    }
     pub fn float_ty(bits: u32) -> Self { t(TypeKind::Float { bits }) }
     pub fn ptr(pointee: Type) -> Self { t(TypeKind::Pointer(Box::new(pointee))) }
     pub fn array(elem: Type, len: ArrayLen) -> Self { t(TypeKind::Array { elem: Box::new(elem), len }) }
     pub fn func(ret: Type, params: Vec<Type>, variadic: bool) -> Self {
         t(TypeKind::Func { ret: Box::new(ret), params, variadic })
     }
-    pub fn with_quals(mut self, q: Quals) -> Self { self.quals = q; self }
 
     pub fn vector(elem: Type, count: usize, bytes: usize) -> Self {
         let mut ty = t(TypeKind::Array { elem: Box::new(elem), len: ArrayLen::Const(count) });
@@ -131,7 +127,6 @@ impl Type {
             _ => false,
         }
     }
-    pub fn base(&self) -> &TypeKind { &self.kind }
     pub fn func_parts(&self) -> Option<(&Type, &[Type], bool)> {
         match &self.kind {
             TypeKind::Func { ret, params, variadic } => Some((ret, params, *variadic)),
@@ -544,10 +539,6 @@ pub fn usual_arith_type(a: &Type, b: &Type, model: &DataModel) -> Type {
     a
 }
 
-pub fn is_long_ty(ty: &Type, model: &DataModel) -> bool {
-    matches!(&ty.kind, TypeKind::Int { bits, signed, .. } if (*bits as usize) == model.long_size * 8 && *signed)
-}
-
 /// Layout members into a struct/union. `members`: (name, type, bitfield width).
 /// Returns (fields, total size, alignment). Anonymous struct/union members are kept as
 /// fields with name None; parser may flatten them (lowering handles both).
@@ -950,7 +941,7 @@ pub fn struct_field_info<'a>(ty: &Type, field: &str, structs: &'a StructTable) -
 
 /// Total byte offset of a field path (through anonymous members), for member access lowering.
 pub fn field_byte_offset(ty: &Type, field: &str, structs: &StructTable) -> Option<(usize, Type, Option<Bitfield>)> {
-    let (f, path) = struct_field_info(ty, field, structs)?;
+    let (_, path) = struct_field_info(ty, field, structs)?;
     let root_id = match &ty.kind { TypeKind::Struct(id) | TypeKind::Union(id) => *id as usize, _ => return None };
     let mut cur = structs.structs.get(root_id)?;
     let mut off = 0usize;

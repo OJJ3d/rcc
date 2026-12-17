@@ -225,8 +225,6 @@ pub fn dump_macros(opts: &PreprocOpts) -> String {
     out
 }
 
-pub fn span_dummy() -> Span { Span::dummy() }
-
 // ---------------------------------------------------------------------------
 // Small helpers
 
@@ -476,20 +474,6 @@ fn manual_parse_number(raw_in: &str) -> NumLit {
     }
 }
 
-fn parse_number_wrap(raw: &str) -> NumLit {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::lexer::parse_number_raw(raw)
-    }));
-    match res {
-        Ok(Ok(n)) => n,
-        _ => manual_parse_number(raw),
-    }
-}
-
-fn tokenize_strict(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    tokenize_strict_asm(src, file, map, false)
-}
-
 fn tokenize_strict_asm(src: &str, file: u32, map: &SourceMap, assembly: bool) -> Result<Vec<Token>, String> {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::lexer::tokenize_asm(src, file, map, assembly)
@@ -547,7 +531,7 @@ fn mini_tokenize(src: &str, file: u32) -> Vec<Token> {
         if c == '/' && i + 1 < n && chars[i + 1] == '*' {
             i += 2; col += 2;
             while i < n && !(chars[i] == '*' && i + 1 < n && chars[i + 1] == '/') {
-                if chars[i] == '\n' { line += 1; col = 1; line_has = false; pending_space = false; }
+                if chars[i] == '\n' { line += 1; col = 1; line_has = false; }
                 else { col += 1; }
                 i += 1;
             }
@@ -580,7 +564,7 @@ fn mini_tokenize(src: &str, file: u32) -> Vec<Token> {
             while i < n && chars[i] != quote {
                 let ch = chars[i];
                 if ch == '\n' { line += 1; col = 1; i += 1; continue; }
-                let mut unit: u32;
+                let unit: u32;
                 if ch == '\\' && i + 1 < n {
                     i += 1; col += 1;
                     let e = chars[i];
@@ -626,7 +610,7 @@ fn mini_tokenize(src: &str, file: u32) -> Vec<Token> {
                             }
                             unit = v;
                         }
-                        '\n' => { line += 1; col = 1; line_has = false; unit = 0; }
+                        '\n' => { line += 1; col = 1; unit = 0; }
                         other => unit = other as u32,
                     }
                 } else {
@@ -2586,7 +2570,7 @@ impl IfParser {
         while self.eat_punct("||") {
             let rhs_live = live && !lhs.truthy();
             let rhs = self.parse_and(rhs_live);
-            lhs = Val::I(((lhs.truthy() || rhs.truthy()) as i128), false);
+            lhs = Val::I((lhs.truthy() || rhs.truthy()) as i128, false);
             if !live { lhs = Val::I(0, false); }
         }
         lhs
@@ -2597,7 +2581,7 @@ impl IfParser {
         while self.eat_punct("&&") {
             let rhs_live = live && lhs.truthy();
             let rhs = self.parse_bitor(rhs_live);
-            lhs = Val::I(((lhs.truthy() && rhs.truthy()) as i128), false);
+            lhs = Val::I((lhs.truthy() && rhs.truthy()) as i128, false);
             if !live { lhs = Val::I(0, false); }
         }
         lhs

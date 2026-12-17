@@ -17,8 +17,6 @@ pub enum IrConst {
     Float(f64),
     /// Global symbol plus byte addend (function, variable, string label).
     Global(String, i64),
-    /// Address of a label inside a function (computed goto): (function, label).
-    BlockAddr(String, String),
     Zero,
     /// Array of constants (element type implied by context).
     Array(Vec<IrConst>),
@@ -193,7 +191,6 @@ impl IrBuilder {
     pub fn switch_to(&mut self, b: BlockId) {
         self.cur = b;
     }
-    pub fn cur_block_id(&self) -> BlockId { self.cur }
     fn block_mut(&mut self) -> &mut Block {
         // Block ids are dense and appended in id order: index directly
         // (was a linear search per emit — O(instrs x blocks) blowup).
@@ -233,11 +230,3 @@ pub fn dump_module(m: &IrModule) -> String {
     s
 }
 
-pub fn find_instr<'a>(f: &'a IrFunction, v: ValueId) -> Option<&'a Instr> {
-    for b in &f.blocks {
-        for i in &b.instrs {
-            if i.id == v { return Some(i); }
-        }
-    }
-    None
-}

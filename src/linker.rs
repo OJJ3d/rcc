@@ -139,32 +139,6 @@ pub fn link(
     lk.run()
 }
 
-pub fn referenced_undefined(objects: &[ElfFile]) -> Vec<String> {
-    let mut defined: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for ef in objects {
-        for s in &ef.symbols {
-            if !s.name.is_empty() && s.bind() != STB_LOCAL && s.shndx != 0 {
-                defined.insert(s.name.clone());
-            }
-        }
-    }
-    for ef in objects {
-        for s in &ef.symbols {
-            if !s.name.is_empty()
-                && s.bind() == STB_GLOBAL
-                && s.shndx == 0
-                && !defined.contains(&s.name)
-                && seen.insert(s.name.clone())
-            {
-                out.push(s.name.clone());
-            }
-        }
-    }
-    out
-}
-
 // ---------- internal types ----------
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -245,7 +219,6 @@ struct IpltPlan {
 
 #[derive(Clone, Debug)]
 struct CopyAlloc {
-    name: String,
     size: u64,
     align: u64,
     off: u64,
@@ -254,7 +227,6 @@ struct CopyAlloc {
 #[derive(Clone, Debug)]
 struct CommonAlloc {
     size: u64,
-    align: u64,
     off: u64,
     is_tls: bool,
 }
@@ -383,7 +355,6 @@ struct InObj {
 
 struct SharedLib {
     ef: ElfFile,
-    bias: usize,
     soname: Option<String>,
     defs: HashMap<String, ElfSymbol>,
     /// name -> default version name (only for symbols whose dynsym entry
@@ -609,10 +580,8 @@ fn is_synth_candidate(name: &str, objs: &[InObj]) -> bool {
 struct Linker {
     entry: String,
     shared_out: bool,
-    pie: bool,
     strip: bool,
     gc_sections: bool,
-    image_base: Option<u64>,
     needed_opt: Vec<String>,
     is64: bool,
     machine: u16,
@@ -684,7 +653,7 @@ impl Linker {
                     defs.entry(s.name.clone()).or_insert_with(|| s.clone());
                 }
             }
-            shared.push(SharedLib { ef, bias, soname, defs, versions });
+            shared.push(SharedLib { ef, soname, defs, versions });
         }
 
         let mut objs: Vec<InObj> = Vec::new();
@@ -718,7 +687,7 @@ impl Linker {
                     defs.entry(s.name.clone()).or_insert_with(|| s.clone());
                 }
             }
-            shared.push(SharedLib { ef, bias, soname, defs, versions });
+            shared.push(SharedLib { ef, soname, defs, versions });
         }
 
         if objs.is_empty() && shared_libs.is_empty() && pending_shared.is_empty() && archives.is_empty() {
@@ -780,10 +749,8 @@ impl Linker {
         let mut lk = Linker {
             entry: opts.entry.clone(),
             shared_out: opts.shared,
-            pie: opts.pie,
             strip: opts.strip,
             gc_sections: opts.gc_sections,
-            image_base: opts.image_base,
             needed_opt: opts.needed.clone(),
             is64,
             machine,
@@ -1036,10 +1003,6 @@ impl Linker {
 
     fn sec_of(&self, oid: usize, vec_idx: usize) -> Option<&crate::elf::ElfSection> {
         self.objs.get(oid).and_then(|o| o.ef.sections.get(vec_idx))
-    }
-
-    fn global_def_id(name: &str) -> SymId {
-        SymId::Global(name.to_string())
     }
 
     fn derive_sym_id(&self, oid: usize, symi: usize) -> SymId {
@@ -1730,7 +1693,7 @@ impl Linker {
             1
         };
         let idx = self.copies.len();
-        self.copies.push(CopyAlloc { name: name.to_string(), size, align, off: 0 });
+        self.copies.push(CopyAlloc { size, align, off: 0 });
         self.copy_map.insert(name.to_string(), idx);
         self.register_dyn(name);
         // GNU ld emits alias dynsyms for COPY slots (e.g. environ and
@@ -1894,7 +1857,7 @@ impl Linker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_aarch64(&mut self, oid: usize, sec: usize, off: u64, ty: u32, symi: usize, _a: i64, _id: &SymId, _cls: &SymClass, _field_writable: bool) {
+    fn scan_aarch64(&mut self, oid: usize, sec: usize, _off: u64, ty: u32, symi: usize, _a: i64, _id: &SymId, _cls: &SymClass, _field_writable: bool) {
         if self.dynamic_out {
             self.scan_error("dynamic linking for AArch64 is not implemented yet".to_string());
             return;
@@ -1906,7 +1869,7 @@ impl Linker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_riscv64(&mut self, oid: usize, sec: usize, off: u64, ty: u32, symi: usize, _a: i64, _id: &SymId, _cls: &SymClass, _field_writable: bool) {
+    fn scan_riscv64(&mut self, oid: usize, sec: usize, _off: u64, ty: u32, symi: usize, _a: i64, _id: &SymId, _cls: &SymClass, _field_writable: bool) {
         if self.dynamic_out {
             self.scan_error("dynamic linking for RISC-V is not implemented yet".to_string());
             return;
@@ -2221,7 +2184,7 @@ impl Linker {
                 };
                 self.global_common.insert(
                     name.clone(),
-                    CommonAlloc { size, align: al, off, is_tls },
+                    CommonAlloc { size, off, is_tls },
                 );
             }
         }
@@ -2245,7 +2208,7 @@ impl Linker {
                     };
                     self.local_common.insert(
                         (oid, symi),
-                        CommonAlloc { size: s.size, align: al, off, is_tls },
+                        CommonAlloc { size: s.size, off, is_tls },
                     );
                 }
             }
@@ -2381,7 +2344,7 @@ impl Linker {
             self.push_dyn(DynLoc::Plt0Field(10), relative, SymExpr::Zero, AddExpr::GotPltPlus(8), false);
         }
 
-        let mut push = |lk: &mut Linker, name: &str, ty: u32, flags: u64, align: u64, entsize: u64, size: u64, group: Group, rank: i32, kind: SecKind, is_tls: bool| {
+        let push = |lk: &mut Linker, name: &str, ty: u32, flags: u64, align: u64, entsize: u64, size: u64, group: Group, rank: i32, kind: SecKind, is_tls: bool| {
             lk.out_secs.push(OutSec {
                 name: name.to_string(),
                 ty,
@@ -4085,7 +4048,7 @@ impl Linker {
         {
             let mut dyn_data: Vec<u8> = Vec::new();
             let mut plt_data: Vec<u8> = Vec::new();
-            let mut put = |data: &mut Vec<u8>, r: &DynRelocOut, is64: bool| {
+            let put = |data: &mut Vec<u8>, r: &DynRelocOut, is64: bool| {
                 if is64 {
                     data.extend_from_slice(&r.offset.to_le_bytes());
                     let info = ((r.sym as u64) << 32) | (r.ty as u64);

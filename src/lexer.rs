@@ -10,10 +10,6 @@
 
 use crate::token::{CharKind, NumLit, SourceMap, Span, TokKind, Token};
 
-pub fn tokenize(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, false).run()
-}
-
 pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool) -> Result<Vec<Token>, String> {
     Lexer::new(src, file, map, assembly).run()
 }

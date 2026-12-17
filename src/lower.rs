@@ -328,7 +328,7 @@ fn has_bitfield(ty: &Type, structs: &StructTable, depth: usize) -> bool {
 
 fn contains_global(c: &IrConst) -> bool {
     match c {
-        IrConst::Global(..) | IrConst::BlockAddr(..) => true,
+        IrConst::Global(..) => true,
         IrConst::Array(v) | IrConst::Struct(v) => v.iter().any(contains_global),
         _ => false,
     }
@@ -389,7 +389,11 @@ fn attr_aligned(attrs: &[crate::ast::Attr]) -> Option<usize> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct LowerOpts {
+    /// Accepted from driver options; lowering leaves position-independent addressing to codegen.
+    #[allow(dead_code)]
     pub pic: bool,
+    /// Accepted from driver options; lowering has no hosted/freestanding branch.
+    #[allow(dead_code)]
     pub freestanding: bool,
     pub common: bool,
     pub arch: crate::target::Arch,
@@ -1708,7 +1712,7 @@ impl<'a> Lowerer<'a> {
         let u8ty = Type::int(8, false);
         let mask128: u128 = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
         let mask_c = self.const_int(mask128 as i128, u64ty.clone(), span);
-        let mut masked = if bf.sso_reversed {
+        let masked = if bf.sso_reversed {
             // Load the whole unit, byte-reverse it (big-endian storage),
             // then extract at the logical LSB bit offset.
             let unit_bytes = bf.container_size.min(8);
@@ -1977,14 +1981,6 @@ impl<'a> Lowerer<'a> {
     }
 
     // ---------- misc eval helpers ----------
-
-    fn pointee_size(&self, ty: &Type) -> Option<usize> {
-        match &ty.kind {
-            TypeKind::Pointer(p) => size_of(p, &self.model, self.structs()),
-            TypeKind::Array { elem, .. } => size_of(elem, &self.model, self.structs()),
-            _ => None,
-        }
-    }
 
     fn scale_index(&mut self, v: ValueId, from_ty: &Type, elem_ty: &Type, span: Span) -> ValueId {
         let lt = self.long_ty();
@@ -4052,7 +4048,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let (v, t) = self.eval_expr(&args[0]);
                 let uty = Type::int(bits, false);
-                let mut acc = self.convert(v, &t, &uty, span);
+                let acc = self.convert(v, &t, &uty, span);
                 let nbytes = bits / 8;
                 for i in 0..nbytes {
                     let sh = self.const_int((i * 8) as i128, uty.clone(), span);
@@ -4794,7 +4790,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn atomic_ptr_arg(&mut self, e: &Expr, span: Span) -> (ValueId, Type) {
+    fn atomic_ptr_arg(&mut self, e: &Expr, _span: Span) -> (ValueId, Type) {
         let (v, t) = self.eval_expr(e);
         let td = t.decay();
         let pointee = td.pointee().cloned().unwrap_or_else(|| Type::int(32, true));
@@ -5598,7 +5594,7 @@ impl<'a> Lowerer<'a> {
                 v.truncate(size);
                 v
             }
-            IrConst::Global(..) | IrConst::BlockAddr(..) => vec![0u8; size],
+            IrConst::Global(..) => vec![0u8; size],
             IrConst::Array(elems) => {
                 let mut buf = vec![0u8; size];
                 if let TypeKind::Array { elem, .. } = &ty.kind {
@@ -6341,7 +6337,7 @@ impl<'a> Lowerer<'a> {
                 flatten_leaves(elem, self.structs(), &self.model, Vec::new(), &mut leaves, 0);
                 let elem_scalar = leaves.len() <= 1 && !is_agg(elem);
                 let mut elems: Vec<IrConst> = Vec::new();
-                let mut ensure = |elems: &mut Vec<IrConst>, i: usize, lw: &Lowerer| {
+                let ensure = |elems: &mut Vec<IrConst>, i: usize, lw: &Lowerer| {
                     while elems.len() <= i {
                         elems.push(lw.zero_for(elem));
                     }

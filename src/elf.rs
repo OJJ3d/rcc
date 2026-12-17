@@ -9,7 +9,6 @@
 //! applied accordingly. Reader returns the addend from RELA; for REL it returns 0
 //! (the addend lives in the target field, the linker extracts it there) and sets rela=false.)
 
-pub const SHT_NULL: u32 = 0;
 pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
@@ -21,8 +20,6 @@ pub const SHT_DYNSYM: u32 = 11;
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
 pub const SHF_EXECINSTR: u64 = 0x4;
-pub const SHF_MERGE: u64 = 0x10;
-pub const SHF_STRINGS: u64 = 0x20;
 
 pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;
@@ -32,8 +29,6 @@ pub const STT_NOTYPE: u8 = 0;
 pub const STT_OBJECT: u8 = 1;
 pub const STT_FUNC: u8 = 2;
 pub const STT_SECTION: u8 = 3;
-pub const STT_FILE: u8 = 4;
-pub const STT_COMMON: u8 = 5;
 
 pub const SHN_UNDEF: u16 = 0;
 pub const SHN_ABS: u16 = 0xfff1;
@@ -55,9 +50,6 @@ pub struct ObjSection {
 impl ObjSection {
     pub fn progbits(name: &str, flags: u64, align: u64, data: Vec<u8>) -> Self {
         Self { name: name.to_string(), ty: SHT_PROGBITS, flags, align, data, entsize: 0, link: 0, info: 0 }
-    }
-    pub fn nobits(name: &str, flags: u64, align: u64, size: usize) -> Self {
-        Self { name: name.to_string(), ty: SHT_NOBITS, flags, align, data: vec![0u8; size], entsize: 0, link: 0, info: 0 }
     }
 }
 

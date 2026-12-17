@@ -25,6 +25,8 @@ pub struct TargetInfo {
     pub triple: String,
     pub model: DataModel,
     pub elf_machine: u16,
+    /// ABI varargs flavor; part of the target description contract for backends.
+    #[allow(dead_code)]
     pub va_flavor: VaFlavor,
 }
 
@@ -204,9 +206,4 @@ pub fn i386_return_in_regs(ty: &Type, target: &TargetInfo, structs: &StructTable
         return false;
     }
     matches!(size_of(ty, &target.model, structs), Some(1) | Some(2) | Some(4) | Some(8))
-}
-
-/// Whether a type passes in registers at all under this target's ABI (non-aggregate scalar).
-pub fn is_reg_scalar(ty: &Type) -> bool {
-    ty.is_integer() || ty.is_float() || ty.is_pointer()
 }

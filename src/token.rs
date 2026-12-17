@@ -99,30 +99,6 @@ impl Token {
     pub fn new(kind: TokKind, span: Span, at_beg: bool, has_space: bool) -> Self {
         Self { kind, span, at_beg, has_space, spliced_before: false }
     }
-    pub fn ident(s: &str, span: Span) -> Self {
-        Token::new(TokKind::Ident(s.to_string()), span, false, true)
-    }
-    pub fn punct(s: &str, span: Span) -> Self {
-        Token::new(TokKind::Punct(s.to_string()), span, false, true)
-    }
-    pub fn is_ident(&self, s: &str) -> bool {
-        matches!(&self.kind, TokKind::Ident(x) if x == s)
-    }
-    pub fn is_punct(&self, s: &str) -> bool {
-        matches!(&self.kind, TokKind::Punct(x) if x == s)
-    }
-    pub fn ident_str(&self) -> Option<&str> {
-        match &self.kind {
-            TokKind::Ident(x) => Some(x),
-            _ => None,
-        }
-    }
-    pub fn punct_str(&self) -> Option<&str> {
-        match &self.kind {
-            TokKind::Punct(x) => Some(x),
-            _ => None,
-        }
-    }
     /// Text reconstruction used for stringification and diagnostics.
     pub fn describe(&self) -> String {
         match &self.kind {

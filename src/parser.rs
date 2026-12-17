@@ -7,7 +7,7 @@
 use crate::ast::{
     align_of, const_eval_int, layout_members, size_of, struct_field_type, type_of, types_compatible,
     ArrayLen, AsmOperand, Attr, AttrArg, BinOp, DataModel, Decl, Designator, Expr, ExprKind, ExtDecl,
-    Field, FuncDef, InitItem, Initializer, Quals, Stmt, StmtKind, Storage, StructInfo, StructTable,
+    FuncDef, InitItem, Initializer, Quals, Stmt, StmtKind, Storage, StructInfo, StructTable,
     TranslationUnit, Type, TypeKind, UnOp, AssignOp,
 };
 use crate::token::{CharKind, NumLit, SourceMap, Span, TokKind, Token};
@@ -15,6 +15,8 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ParseOpts {
+    /// Accepted from driver options; kept on the parser contract for target-specific parsing.
+    #[allow(dead_code)]
     pub freestanding: bool,
     pub arch: crate::target::Arch,
 }
@@ -347,10 +349,10 @@ impl<'a> Parser<'a> {
             self.bump();
             loop {
                 self.skip_extension();
-                let mut last: Option<String> = None;
+                let mut last: String;
                 loop {
                     match self.cur_ident() {
-                        Some(n) => { self.bump(); last = Some(n); }
+                        Some(n) => { self.bump(); last = n; }
                         None => return Err(self.err("expected attribute name")),
                     }
                     if self.eat_punct("::") || (self.is_punct_at(self.pos, ":") && self.is_punct_at(self.pos + 1, ":")) {
@@ -359,7 +361,7 @@ impl<'a> Parser<'a> {
                     }
                     break;
                 }
-                let name = Self::norm_attr_name(&last.unwrap_or_default());
+                let name = Self::norm_attr_name(&last);
                 let mut args = Vec::new();
                 if self.eat_punct("(") {
                     if !self.is_punct(")") {
@@ -1526,7 +1528,6 @@ impl<'a> Parser<'a> {
     fn parse_init_item(&mut self, expected: &Option<Type>) -> R<Vec<InitItem>> {
         let mut path: Vec<Designator> = Vec::new();
         let mut range: Option<(usize, usize, usize)> = None; // lo, hi, insert_pos
-        let mut terminated = false;
         loop {
             if self.is_punct(".") {
                 self.bump();
@@ -1551,12 +1552,10 @@ impl<'a> Parser<'a> {
                 let f = self.expect_any_ident()?;
                 self.bump(); // ':'
                 path.push(Designator::Field(f));
-                terminated = true;
                 break;
             } else {
                 break;
             }
-            if terminated { break; }
             if self.eat_punct("=") { break; }
             if self.eat_punct(":") { break; }
             if self.is_punct(".") || self.is_punct("[") { continue; }

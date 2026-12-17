@@ -77,6 +77,8 @@ pub struct CodeGenOpts {
     #[allow(dead_code)]
     pub opt_level: OptLevel,
     pub stack_protector: bool,
+    /// Accepted from driver options; frame layout is red-zone-free on both modes.
+    #[allow(dead_code)]
     pub no_red_zone: bool,
     /// `-mno-sse`/`-mno-sse2`: avoid emitting SSE register saves/uses.
     pub no_sse: bool,
@@ -167,9 +169,6 @@ impl<'a> ModCtx<'a> {
         for g in self.globals { if g.name == name { return g.weak || !g.is_static; } }
         for f in self.funcs { if f.name == name { return f.weak || !f.is_static; } }
         true
-    }
-    fn is_defined(&self, name: &str) -> bool {
-        self.globals.iter().any(|g| g.name == name) || self.funcs.iter().any(|f| f.name == name)
     }
 }
 
@@ -851,7 +850,7 @@ impl<'a> FnGen<'a> {
         // frame layout
         let mut used: usize = 0;
         let mut objs: Vec<(i64, usize, usize)> = Vec::new();
-        let mut alloc = |used: &mut usize, sz: usize, al: usize| -> i64 {
+        let alloc = |used: &mut usize, sz: usize, al: usize| -> i64 {
             *used = align_up(*used + sz, al.max(1));
             -(*used as i64)
         };
@@ -875,7 +874,7 @@ impl<'a> FnGen<'a> {
             g.saved_ebx_disp = Some(d);
             objs.push((d, 4, 4));
         }
-        let mut alloc_val = |used: &mut usize, homes: &mut std::collections::HashMap<u32, i64>, objs: &mut Vec<(i64, usize, usize)>, vid: u32, ty: &Type| {
+        let alloc_val = |used: &mut usize, homes: &mut std::collections::HashMap<u32, i64>, objs: &mut Vec<(i64, usize, usize)>, vid: u32, ty: &Type| {
             if homes.contains_key(&vid) { return; }
             let raw = ty_size(ty, ctx.model, ctx.structs).max(1);
             let sz = if ty.is_void() || is_aggregate(ty) || ty.is_vector { align_up(raw, ptr_sz) } else { raw };
@@ -1660,34 +1659,6 @@ impl<'a> FnGen<'a> {
         None
     }
 
-    /// Resolve a pointer value that is statically a local Alloca (possibly
-    /// through same-width casts and constant PtrAdds) to an rbp frame offset.
-    fn static_ptr_addr(&self, v: ValueId) -> Option<i64> {
-        self.static_ptr_addr_fuel(v, 16)
-    }
-
-    fn static_ptr_addr_fuel(&self, v: ValueId, fuel: u32) -> Option<i64> {
-        if fuel == 0 { return None; }
-        let ins = self.find_instr(v)?;
-        match &ins.kind {
-            InstrKind::Alloca { count: None } => self.alloca_storage.get(&v.0).copied(),
-            InstrKind::Cast(ck, a) if matches!(ck, CastKind::BitCast | CastKind::IntToPtr | CastKind::PtrToInt) => {
-                if self.val_ty_of(*a).is_pointer() || self.val_ty_of(*a).is_integer() || self.val_ty_of(*a).is_pointer() {
-                    self.static_ptr_addr_fuel(*a, fuel - 1)
-                } else { None }
-            }
-            InstrKind::PtrAdd(a, b) => {
-                let base = self.static_ptr_addr_fuel(*a, fuel - 1)?;
-                let off = match self.find_instr(*b).map(|i| &i.kind) {
-                    Some(InstrKind::ConstInt(n)) if *n >= i32::MIN as i128 && *n <= i32::MAX as i128 => *n as i64,
-                    _ => return None,
-                };
-                Some(base + off)
-            }
-            _ => None,
-        }
-    }
-
     fn load_from_ptr_val(&mut self, ptr_vid: ValueId, dst: ValueId) {
         let dty = self.val_ty_of(dst);
         let sz = ty_size(&dty, self.ctx.model, self.ctx.structs);
@@ -1987,7 +1958,6 @@ impl<'a> FnGen<'a> {
     }
 
     fn epilogue(&mut self) {
-        let pw = self.ptr_sz as u8;
         if self.ctx.opts.stack_protector {
             if let Some(cd) = self.canary_disp {
                 let ok = self.new_label("chkok");
@@ -4602,7 +4572,7 @@ impl<'a> FnGen<'a> {
             name: Option<String>,
             val: Option<ValueId>,
             temp_ptr: Option<ValueId>,
-            is_output: unified_is_output,
+            is_output: UnifiedIsOutput,
             kind: Kind,
             reg: Option<Reg>,
             base_reg: Option<Reg>,
@@ -4610,7 +4580,7 @@ impl<'a> FnGen<'a> {
             early_clobber: bool,
             plus: bool,
         }
-        type unified_is_output = bool;
+        type UnifiedIsOutput = bool;
         let mut descs: Vec<OpDesc> = Vec::new();
         for (i, o) in outputs.iter().enumerate() {
             descs.push(OpDesc {
@@ -4690,7 +4660,7 @@ impl<'a> FnGen<'a> {
         let mut used_gp: Vec<Reg> = Vec::new();
         let mut used_xmm: Vec<usize> = Vec::new();
         let mut used_st: Vec<usize> = Vec::new();
-        let mut alloc_gp = |used: &mut Vec<Reg>, avoid: &[Reg]| -> Option<Reg> {
+        let alloc_gp = |used: &mut Vec<Reg>, avoid: &[Reg]| -> Option<Reg> {
             for r in &gp_pool {
                 if !used.contains(r) && !avoid.contains(r) && !clobbered.contains(r) { return Some(*r); }
             }
@@ -5106,17 +5076,6 @@ fn home_owner_of(op: &Operand, homes: &HashMap<i64, i64>) -> Option<i64> {
     None
 }
 
-fn add_op_read_regs(op: &Operand, reads: &mut Vec<Reg>) {
-    match op {
-        Operand::Reg(r) if is_gp_reg(*r) => reads.push(*r),
-        Operand::Mem(m) => {
-            if let Some(b) = m.base { if is_gp_reg(b) { reads.push(b); } }
-            if let Some(i) = m.index { if is_gp_reg(i) { reads.push(i); } }
-        }
-        _ => {}
-    }
-}
-
 fn setcc_op(op: &str) -> bool {
     op.starts_with("set") && op.len() > 3
 }
@@ -5212,7 +5171,7 @@ fn next_code_item(items: &[AsmItem], mut i: usize) -> Option<usize> {
     None
 }
 
-fn pass_fold_imm_stores(items: &mut Vec<AsmItem>, homes: &HashMap<i64, i64>) -> bool {
+fn pass_fold_imm_stores(items: &mut Vec<AsmItem>, _homes: &HashMap<i64, i64>) -> bool {
     let n = items.len();
     let mut changed = false;
     for i in 0..n {
@@ -5388,8 +5347,8 @@ fn reg_writes_of(insn: &Insn, _is64: bool) -> Option<Vec<Reg>> {
         "cdq" | "cltd" | "cqo" | "cqto" => Some(vec![Reg::RDX]),
         "addss" | "addsd" | "subss" | "subsd" | "mulss" | "mulsd" | "divss" | "divsd" | "sqrtss"
         | "sqrtsd" | "minss" | "minsd" | "maxss" | "maxsd" | "xorps" | "xorpd" | "pxor" | "andps"
-        | "andpd" | "orps" | "orpd" | "movaps" | "movups" | "movdqa" | "movdqu" => Some(vec![]),
-        "movs" | "movsb" | "movsw" | "movsl" | "movsd" | "stos" | "stosb" | "stosw" | "stosl"
+        | "andpd" | "orps" | "orpd" | "movdqa" => Some(vec![]),
+        "movs" | "movsb" | "movsw" | "movsl" | "stos" | "stosb" | "stosw" | "stosl"
         | "scas" | "scasb" | "cmps" | "cmpsb" => None,
         _ => {
             if is_cf_op(op) { None } else {
@@ -5764,7 +5723,7 @@ fn live_effects(insn: &Insn, is64: bool) -> Option<LiveFx> {
     Some(fx)
 }
 
-fn process_live_segment(items: &mut Vec<AsmItem>, seg: &[usize], deleted: &mut [bool], is64: bool, pic: bool, boundary: Option<usize>) -> bool {
+fn process_live_segment(items: &mut Vec<AsmItem>, seg: &[usize], deleted: &mut [bool], is64: bool, _pic: bool, boundary: Option<usize>) -> bool {
     // The frame pointer and stack pointer are fixed function-wide state used
     // by instructions in later blocks; they must stay live across every
     // control-flow boundary.
@@ -5920,21 +5879,6 @@ fn ext_load_src_size(op: &str) -> Option<u8> {
         "movslq" | "movsxd" => Some(4),
         _ => None,
     }
-}
-
-fn is_ext_load_op(op: &str) -> bool {
-    ext_load_src_size(op).is_some()
-}
-
-fn is_string_opname(op: &str) -> bool {
-    matches!(op,
-        "movsb" | "movsw" | "movsl" | "movsq"
-        | "cmpsb" | "cmpsw" | "cmpsl" | "cmpsq"
-        | "stosb" | "stosw" | "stosl" | "stosq"
-        | "lodsb" | "lodsw" | "lodsl" | "lodsq"
-        | "scasb" | "scasw" | "scasl" | "scasq"
-        | "insb" | "insw" | "insl" | "insq"
-        | "outsb" | "outsw" | "outsl" | "outsq")
 }
 
 
@@ -6726,11 +6670,10 @@ fn compact_frame(items: &mut Vec<AsmItem>, objs: &[(i64, usize, usize)], old_fra
             }
         }
     }
-    let mut updated = false;
     let mut idx = 0usize;
     while idx < items.len() {
         if let AsmItem::Instr(insn) = &items[idx] {
-            if !updated && insn.op == "sub" && insn.args.len() == 2 {
+            if insn.op == "sub" && insn.args.len() == 2 {
                 if let (Operand::Imm(v), Operand::Reg(r)) = (&insn.args[0], &insn.args[1]) {
                     if *v == old_frame as i64 && *r == Reg::RSP {
                         if new_frame == 0 {
@@ -6738,7 +6681,6 @@ fn compact_frame(items: &mut Vec<AsmItem>, objs: &[(i64, usize, usize)], old_fra
                         } else if let AsmItem::Instr(insn) = &mut items[idx] {
                             insn.args[0] = Operand::Imm(new_frame as i64);
                         }
-                        updated = true;
                         break;
                     }
                 }
@@ -7167,12 +7109,6 @@ fn emit_const(prog: &mut AsmProgram, ctx: &ModCtx, c: &IrConst, ty: &Type) -> us
         IrConst::Global(symb, add) => {
             let n = if sz == 0 { model.ptr_size } else { sz };
             prog.items.push(AsmItem::DataReloc { kind: reloc_kind_for_size(n), sym: symb.clone(), addend: *add });
-            n
-        }
-        IrConst::BlockAddr(fname, label) => {
-            let n = if sz == 0 { model.ptr_size } else { sz };
-            let sym = resolve_block_addr(ctx.funcs, fname, label);
-            prog.items.push(AsmItem::DataReloc { kind: reloc_kind_for_size(n), sym, addend: 0 });
             n
         }
         IrConst::Zero => {
