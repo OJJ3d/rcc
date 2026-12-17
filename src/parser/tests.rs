@@ -1,0 +1,272 @@
+use super::*;
+use crate::ast::{
+    const_eval_int, ArrayLen, AttrArg, BinOp, Designator, ExtDecl, Initializer, StmtKind, TranslationUnit,
+    TypeKind,
+};
+use crate::preproc::{preprocess_stdin, PreprocOpts};
+use crate::target::Arch;
+
+fn parse_src(src: &str) -> Result<TranslationUnit, String> {
+    let mut map = SourceMap::new();
+    let pres = preprocess_stdin(src, &mut map, &PreprocOpts::default())?;
+    parse(
+        pres.tokens,
+        &map,
+        &DataModel::x86_64(),
+        ParseOpts { freestanding: false, arch: Arch::X86_64 },
+    )
+}
+
+fn func<'a>(tu: &'a TranslationUnit, name: &str) -> &'a crate::ast::FuncDef {
+    tu.decls
+        .iter()
+        .find_map(|d| match d {
+            ExtDecl::Func(f) if f.name == name => Some(f),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing function {}", name))
+}
+
+fn var<'a>(tu: &'a TranslationUnit, name: &str) -> &'a crate::ast::Decl {
+    tu.decls
+        .iter()
+        .find_map(|d| match d {
+            ExtDecl::Var(v) if v.name == name => Some(v),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing variable {}", name))
+}
+
+#[test]
+fn function_definition_keeps_params_and_return_type() {
+    let tu = parse_src("int add(int a, const char *b) { return a; }").unwrap();
+    let fd = func(&tu, "add");
+    assert!(fd.body.is_some());
+    assert_eq!(fd.param_names, vec!["a".to_string(), "b".to_string()]);
+    match &fd.ty.kind {
+        TypeKind::Func { ret, params, variadic } => {
+            assert!(matches!(ret.kind, TypeKind::Int { bits: 32, signed: true, .. }));
+            assert!(!variadic);
+            assert_eq!(params.len(), 2);
+            assert!(matches!(params[0].kind, TypeKind::Int { bits: 32, signed: true, .. }));
+            match &params[1].kind {
+                TypeKind::Pointer(p) => assert!(matches!(p.kind, TypeKind::Int { bits: 8, .. })),
+                other => panic!("expected pointer param, got {:?}", other),
+            }
+        }
+        other => panic!("expected function type, got {:?}", other),
+    }
+}
+
+#[test]
+fn struct_layout_matches_sysv_x86_64() {
+    let tu = parse_src("struct S { char a; int b; long c; }; struct S g;").unwrap();
+    let info = tu
+        .structs
+        .structs
+        .iter()
+        .find(|s| s.name.as_deref() == Some("S"))
+        .expect("struct S");
+    assert_eq!(info.size, 16);
+    assert_eq!(info.align, 8);
+    let offsets: Vec<usize> = info.fields.iter().map(|f| f.offset).collect();
+    assert_eq!(offsets, vec![0, 4, 8]);
+    let names: Vec<Option<&str>> = info.fields.iter().map(|f| f.name.as_deref()).collect();
+    assert_eq!(names, vec![Some("a"), Some("b"), Some("c")]);
+
+    let g = var(&tu, "g");
+    assert!(matches!(g.ty.kind, TypeKind::Struct(_)));
+    let (f, _) = crate::ast::struct_field_info(&g.ty, "c", &tu.structs).unwrap();
+    assert_eq!(f.offset, 8);
+}
+
+#[test]
+fn nested_declarators_arrays_and_typedefs() {
+    let tu = parse_src(
+        "typedef int (*binop)(int, int); binop ops[2]; int matrix[2][3]; int take(int (*cb)(int));",
+    )
+    .unwrap();
+    let td = tu
+        .decls
+        .iter()
+        .find_map(|d| match d {
+            ExtDecl::Typedef(t) if t.name == "binop" => Some(t),
+            _ => None,
+        })
+        .expect("typedef binop");
+    match &td.ty.kind {
+        TypeKind::Pointer(p) => match &p.kind {
+            TypeKind::Func { ret, params, variadic } => {
+                assert!(matches!(ret.kind, TypeKind::Int { bits: 32, .. }));
+                assert_eq!(params.len(), 2);
+                assert!(!variadic);
+            }
+            other => panic!("expected function behind pointer, got {:?}", other),
+        },
+        other => panic!("expected pointer type, got {:?}", other),
+    }
+
+    let ops = var(&tu, "ops");
+    match &ops.ty.kind {
+        TypeKind::Array { elem, len } => {
+            assert_eq!(*len, ArrayLen::Const(2));
+            assert!(matches!(elem.kind, TypeKind::Pointer(_)));
+        }
+        other => panic!("expected array, got {:?}", other),
+    }
+    let matrix = var(&tu, "matrix");
+    match &matrix.ty.kind {
+        TypeKind::Array { elem, len } => {
+            assert_eq!(*len, ArrayLen::Const(2));
+            match &elem.kind {
+                TypeKind::Array { len: inner, .. } => assert_eq!(*inner, ArrayLen::Const(3)),
+                other => panic!("expected inner array, got {:?}", other),
+            }
+        }
+        other => panic!("expected outer array, got {:?}", other),
+    }
+}
+
+#[test]
+fn expression_precedence_and_unary_binding() {
+    let tu = parse_src("int f(void) { return 1 + 2 * 3 - -4; }").unwrap();
+    let fd = func(&tu, "f");
+    let body = fd.body.as_ref().unwrap();
+    let ret = body
+        .iter()
+        .find_map(|s| match &s.kind {
+            StmtKind::Return(Some(e)) => Some(e),
+            StmtKind::Compound(items) => items.iter().find_map(|s| match &s.kind {
+                StmtKind::Return(Some(e)) => Some(e),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("return statement");
+    match &ret.kind {
+        ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
+            match &lhs.kind {
+                ExprKind::Binary { op: BinOp::Add, rhs: mul, .. } => {
+                    assert!(matches!(mul.kind, ExprKind::Binary { op: BinOp::Mul, .. }));
+                }
+                other => panic!("expected add lhs, got {:?}", other),
+            }
+            assert!(matches!(rhs.kind, ExprKind::Unary { .. }));
+        }
+        other => panic!("expected subtraction at top, got {:?}", other),
+    }
+}
+
+#[test]
+fn enums_and_sizeof_constant_expression() {
+    let tu = parse_src(
+        "struct S { char c; int i; }; enum E { A = 1, B, C = 10 }; int x = sizeof(struct S);",
+    )
+    .unwrap();
+    let e = tu
+        .structs
+        .enums
+        .iter()
+        .find(|e| e.name.as_deref() == Some("E"))
+        .expect("enum E");
+    assert_eq!(
+        e.constants,
+        vec![("A".to_string(), 1), ("B".to_string(), 2), ("C".to_string(), 10)]
+    );
+    let x = var(&tu, "x");
+    let init = x.init.as_ref().expect("x initializer");
+    let expr = match init {
+        Initializer::Expr(e) => e,
+        other => panic!("expected scalar initializer, got {:?}", other),
+    };
+    let model = DataModel::x86_64();
+    let val = const_eval_int(expr, &|_| None, &|_| None, &tu.structs, &model).expect("const eval sizeof");
+    assert_eq!(val, 8);
+}
+
+#[test]
+fn attributes_attach_to_functions_and_variables() {
+    let tu = parse_src(
+        "__attribute__((section(\".mytext\"), weak, noinline)) int f(int x) { return x; }\n\
+         int g __attribute__((aligned(16)));\n\
+         [[gnu::aligned(8)]] int h;\n",
+    )
+    .unwrap();
+    let f = func(&tu, "f");
+    let section = f.attrs.iter().find(|a| a.name == "section").expect("section attr");
+    assert!(matches!(section.args.first(), Some(AttrArg::Str(s)) if s == ".mytext"));
+    assert!(f.attrs.iter().any(|a| a.name == "weak"));
+    assert!(f.attrs.iter().any(|a| a.name == "noinline"));
+
+    let g = var(&tu, "g");
+    assert!(g.attrs.iter().any(|a| a.name == "aligned"));
+    assert_eq!(g.ty.align_override, Some(16));
+
+    let h = var(&tu, "h");
+    assert!(h.attrs.iter().any(|a| a.name == "aligned"), "attrs: {:?}", h.attrs);
+    assert_eq!(h.ty.align_override, Some(8));
+}
+
+#[test]
+fn designated_initializers_and_array_ranges() {
+    let tu = parse_src(
+        "struct P { int x, y; }; struct P p = { .y = 2, .x = 1 }; int arr[5] = { [1 ... 3] = 7 };",
+    )
+    .unwrap();
+    let p = var(&tu, "p");
+    let items = match p.init.as_ref().unwrap() {
+        Initializer::List(items) => items,
+        other => panic!("expected list initializer, got {:?}", other),
+    };
+    let fields: Vec<Vec<Designator>> = items.iter().map(|it| it.path.clone()).collect();
+    assert_eq!(
+        fields,
+        vec![
+            vec![Designator::Field("y".to_string())],
+            vec![Designator::Field("x".to_string())]
+        ]
+    );
+    let arr = var(&tu, "arr");
+    let items = match arr.init.as_ref().unwrap() {
+        Initializer::List(items) => items,
+        other => panic!("expected list initializer, got {:?}", other),
+    };
+    let indices: Vec<usize> = items
+        .iter()
+        .map(|it| match it.path.as_slice() {
+            [Designator::Index(i)] => *i,
+            other => panic!("expected index designator, got {:?}", other),
+        })
+        .collect();
+    assert_eq!(indices, vec![1, 2, 3]);
+}
+
+#[test]
+fn statement_expression_and_generic_parse() {
+    let tu = parse_src(
+        "int f(void) { int x = _Generic(1, int: 5, default: 0); return ({ int y = x; y + 1; }); }",
+    )
+    .unwrap();
+    let fd = func(&tu, "f");
+    let body = fd.body.as_ref().unwrap();
+    let compound = body
+        .iter()
+        .find_map(|s| match &s.kind {
+            StmtKind::Compound(items) => Some(items),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            // Body may already be the inner compound depending on parser shape.
+            assert!(!body.is_empty());
+            body
+        });
+    assert!(compound.iter().any(|s| matches!(s.kind, StmtKind::Decl(_))));
+    assert!(compound.iter().any(|s| matches!(s.kind, StmtKind::Return(Some(_)))));
+}
+
+#[test]
+fn syntax_errors_are_reported() {
+    assert!(parse_src("int f( { return 0; }").is_err());
+    assert!(parse_src("struct Broken { int x;").is_err());
+    assert!(parse_src("int x = ;").is_err());
+}

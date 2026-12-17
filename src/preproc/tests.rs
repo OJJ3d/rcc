@@ -1,0 +1,125 @@
+use super::*;
+use crate::token::{SourceMap, TokKind, Token};
+
+fn run_with(src: &str, opts: &PreprocOpts) -> Result<PreprocResult, String> {
+    let mut map = SourceMap::new();
+    preprocess_stdin(src, &mut map, opts)
+}
+
+fn descs(tokens: &[Token]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|t| !matches!(t.kind, TokKind::Eof))
+        .map(|t| t.describe())
+        .collect()
+}
+
+fn expand(src: &str) -> Vec<String> {
+    let r = run_with(src, &PreprocOpts::default()).expect("preprocess failed");
+    descs(&r.tokens)
+}
+
+#[test]
+fn object_macros_rescan_recursively() {
+    let d = expand("#define ONE 1\n#define TWO ONE + ONE\nint x = TWO;\n");
+    assert_eq!(d, vec!["int", "x", "=", "1", "+", "1", ";"]);
+}
+
+#[test]
+fn function_macros_prescan_args_and_stringify() {
+    let r = run_with(
+        "#define ADD(a, b) ((a) + (b))\n#define STR(x) #x\nint y = ADD(1, ADD(2, 3));\nconst char *s = STR(hello   world);\n",
+        &PreprocOpts::default(),
+    )
+    .unwrap();
+    let d = descs(&r.tokens);
+    assert!(d.contains(&"1".to_string()));
+    assert!(d.contains(&"2".to_string()));
+    assert!(d.contains(&"3".to_string()));
+    assert!(!d.iter().any(|t| t == "ADD" || t == "STR"));
+    assert_eq!(d.iter().filter(|t| *t == "+").count(), 2);
+    assert!(
+        r.tokens.iter().any(|t| matches!(&t.kind, TokKind::StringLit { bytes, .. } if bytes == b"hello world")),
+        "stringification should collapse whitespace: {:?}",
+        d
+    );
+}
+
+#[test]
+fn token_pasting_and_empty_arguments() {
+    let r = run_with(
+        "#define CAT(a, b) a##b\n#define OPT(a, b) a b\nCAT(foo, bar);\nCAT(1, 2);\nOPT(kept, )\n",
+        &PreprocOpts::default(),
+    )
+    .unwrap();
+    let d = descs(&r.tokens);
+    assert_eq!(d, vec!["foobar", ";", "12", ";", "kept"]);
+}
+
+#[test]
+fn variadic_macros_forward_arguments() {
+    let d = expand("#define LOG(fmt, ...) log(fmt, __VA_ARGS__)\nLOG(\"v=%d\", 1, 2);\n");
+    assert_eq!(d, vec!["log", "(", "\"v=%d\"", ",", "1", ",", "2", ")", ";"]);
+}
+
+#[test]
+fn conditionals_select_one_branch_and_skip_nested() {
+    let src = "#define X 2\n#if defined(X) && X == 2\nint yes;\n#elif 1\nint no;\n#else\nint no2;\n#endif\n#ifndef Y\nint y;\n#endif\n#if 0\n#if 1\nint hidden;\n#endif\n#endif\n";
+    let d = expand(src);
+    assert!(d.contains(&"yes".to_string()));
+    assert!(d.contains(&"y".to_string()));
+    assert!(!d.contains(&"no".to_string()));
+    assert!(!d.contains(&"no2".to_string()));
+    assert!(!d.contains(&"hidden".to_string()));
+}
+
+#[test]
+fn undef_error_and_warning_directives() {
+    let d = expand("#define Z 5\n#undef Z\nZ\n");
+    assert_eq!(d, vec!["Z"]);
+
+    let err = run_with("#error custom failure\n", &PreprocOpts::default()).unwrap_err();
+    assert!(err.contains("custom failure"), "unexpected error: {}", err);
+
+    let r = run_with("#warning careful here\nint ok;\n", &PreprocOpts::default()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("careful here")), "warnings: {:?}", r.warnings);
+}
+
+#[test]
+fn include_angle_uses_search_dir_and_records_file() {
+    let dir = std::env::temp_dir().join(format!("rcc_pp_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hdr = dir.join("rcc_pp_hdr.h");
+    std::fs::write(&hdr, "#define HEADER_VALUE 77\n").unwrap();
+    let mut opts = PreprocOpts::default();
+    opts.include_dirs.push(dir.clone());
+    let r = run_with("#include <rcc_pp_hdr.h>\nint v = HEADER_VALUE;\n", &opts).unwrap();
+    let d = descs(&r.tokens);
+    assert!(d.contains(&"77".to_string()), "tokens: {:?}", d);
+    assert!(
+        r.includes.iter().any(|n| n.ends_with("rcc_pp_hdr.h")),
+        "includes: {:?}",
+        r.includes
+    );
+    let missing = run_with("#include <rcc_pp_missing_header.h>\n", &opts);
+    assert!(missing.is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn predefined_macros_and_line_directive_affect_expansion() {
+    let mut opts = PreprocOpts::default();
+    opts.predefined.push(("FOO".to_string(), "41".to_string()));
+    let r = run_with("FOO __LINE__\n#line 100\n__LINE__\n", &opts).unwrap();
+    let nums: Vec<i128> = r
+        .tokens
+        .iter()
+        .filter_map(|t| match &t.kind {
+            TokKind::Number(n) if !n.is_float => Some(n.uval as i128),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nums.first(), Some(&41));
+    assert!(nums.contains(&1), "__LINE__ on line 1 expected: {:?}", nums);
+    assert!(nums.contains(&100), "#line 100 should renumber next line: {:?}", nums);
+}

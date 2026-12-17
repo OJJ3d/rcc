@@ -119,7 +119,7 @@ mod token;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::target::{Arch, TargetInfo};
@@ -1956,7 +1956,7 @@ fn build_predefined(d: &Driver, tgt: &TargetInfo) -> (Vec<(String, String)>, Vec
     let model = &tgt.model;
     let is64 = tgt.is64();
     let mut v: Vec<(String, String)> = Vec::new();
-    let mut mm = |v: &mut Vec<(String, String)>, k: &str, val: &str| {
+    let mm = |v: &mut Vec<(String, String)>, k: &str, val: &str| {
         v.push((k.to_string(), val.to_string()));
     };
     mm(&mut v, "__GNUC__", "14");
@@ -2154,7 +2154,6 @@ fn build_predefined(d: &Driver, tgt: &TargetInfo) -> (Vec<(String, String)>, Vec
     if d.pthread {
         mm(&mut v, "_REENTRANT", "1");
     }
-    drop(mm);
 
     let mut last_undef: BTreeMap<String, bool> = BTreeMap::new();
     for op in &d.define_ops {
@@ -3672,7 +3671,7 @@ fn run() -> i32 {
         print_infos(&infos, &tgt);
         return 0;
     }
-    let mut d = match parse_args(&args, arch0) {
+    let d = match parse_args(&args, arch0) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{}", e);
@@ -3801,3 +3800,6 @@ fn main() {
     let _ = io::stdout().flush();
     std::process::exit(code);
 }
+
+#[cfg(test)]
+mod driver_tests;

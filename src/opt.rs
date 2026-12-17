@@ -176,7 +176,7 @@ fn eliminate_dead_inline(m: &mut IrModule) {
     let global_names: Vec<String> = m.globals.iter().map(|g| g.name.clone()).collect();
     let mut reachable: HashSet<String> = HashSet::new();
     let mut work: Vec<String> = Vec::new();
-    let mut seed = |name: &str, reachable: &mut HashSet<String>, work: &mut Vec<String>| {
+    let seed = |name: &str, reachable: &mut HashSet<String>, work: &mut Vec<String>| {
         if reachable.insert(name.to_string()) { work.push(name.to_string()); }
     };
     // Roots from global initializers of kept (non-static or used/weak) globals.
@@ -325,7 +325,7 @@ fn simplify_condbr(f: &mut IrFunction) -> bool {
     }
     let cmap = const_map(f);
     let is_zero = |v: ValueId| -> bool {
-        matches!(cmap.get(&v), Some(ConstVal::Int(0)) | Some(ConstVal::Zero))
+        matches!(cmap.get(&v), Some(ConstVal::Int(0)))
     };
     let is_int_or_ptr = |v: ValueId| -> bool {
         let Some(t) = tmap.get(&v) else { return false };
@@ -673,7 +673,6 @@ fn push_condbr_through_phi(f: &mut IrFunction) -> bool {
         match c {
             ConstVal::Int(x) => Some(*x != 0),
             ConstVal::Float(x) => Some(*x != 0.0),
-            ConstVal::Zero => Some(false),
             _ => None,
         }
     };
@@ -1085,7 +1084,6 @@ enum ConstVal {
     Float(f64),
     Global(String, i64),
     BlockAddr(String, String),
-    Zero,
 }
 
 fn const_map(f: &IrFunction) -> HashMap<ValueId, ConstVal> {
@@ -1115,7 +1113,6 @@ fn const_map(f: &IrFunction) -> HashMap<ValueId, ConstVal> {
 fn as_int(c: &ConstVal) -> Option<i128> {
     match c {
         ConstVal::Int(v) => Some(*v),
-        ConstVal::Zero => Some(0),
         _ => None,
     }
 }
@@ -1124,7 +1121,6 @@ fn as_float(c: &ConstVal) -> Option<f64> {
     match c {
         ConstVal::Float(v) => Some(*v),
         ConstVal::Int(v) => Some(*v as f64),
-        ConstVal::Zero => Some(0.0),
         _ => None,
     }
 }
@@ -1145,16 +1141,6 @@ fn int_bits_of(t: &Type, model: &DataModel) -> u32 {
         TypeKind::Pointer(_) => model.ptr_size as u32 * 8,
         TypeKind::Float { bits } => *bits,
         _ => 32,
-    }
-}
-
-fn mask_u128(bits: u32) -> u128 {
-    if bits >= 128 {
-        u128::MAX
-    } else if bits == 0 {
-        0
-    } else {
-        (1u128 << bits) - 1
     }
 }
 
@@ -1291,15 +1277,6 @@ fn fold_cast(
         }
         return None;
     }
-    if matches!(c, ConstVal::Zero) {
-        if dst_ty.is_float() {
-            return Some(InstrKind::ConstFloat(0.0));
-        }
-        if dst_ty.is_integer() || dst_ty.is_pointer() {
-            return Some(InstrKind::ConstInt(0));
-        }
-        return None;
-    }
     match (kind, c) {
         (Trunc, ConstVal::Int(v)) => {
             let bits = int_bits_of(dst_ty, model);
@@ -1362,8 +1339,8 @@ fn fold_cast(
             } else if matches!(dst_ty.kind, TypeKind::Float { bits: 32 }) {
                 Some(InstrKind::ConstInt(0))
             } else {
-                let bitsNow = int_bits_of(dst_ty, model);
-                let b = if bitsNow == 32 {
+                let bits_now = int_bits_of(dst_ty, model);
+                let b = if bits_now == 32 {
                     (*v as f32).to_bits() as i128
                 } else {
                     v.to_bits() as i128
@@ -1677,7 +1654,7 @@ fn trivial_phi(f: &mut IrFunction) -> bool {
             }
         }
     }
-    let mut changed = !subst.is_empty() || !to_undef.is_empty() || !const_fold.is_empty();
+    let changed = !subst.is_empty() || !to_undef.is_empty() || !const_fold.is_empty();
     if !to_undef.is_empty() {
         for b in f.blocks.iter_mut() {
             for i in b.instrs.iter_mut() {
@@ -1983,7 +1960,6 @@ fn mem2reg(f: &mut IrFunction, model: &DataModel) {
     struct PVar {
         id: ValueId,
         ty: Type,
-        block: usize,
     }
     let mut pvars: Vec<PVar> = Vec::new();
     let block_of_map: HashMap<ValueId, usize> = {
@@ -2007,7 +1983,7 @@ fn mem2reg(f: &mut IrFunction, model: &DataModel) {
                 }
                 let elem_ty = i.ty.pointee().cloned().unwrap_or_else(|| i.ty.clone());
                 if promotable_check(f, i.id, &elem_ty, model, &reachable, &block_of_fn) {
-                    pvars.push(PVar { id: i.id, ty: elem_ty, block: bi });
+                    pvars.push(PVar { id: i.id, ty: elem_ty });
                 }
             }
         }
@@ -2023,7 +1999,7 @@ fn mem2reg(f: &mut IrFunction, model: &DataModel) {
             next_id = next_id.max(i.id.0 + 1);
         }
     }
-    let mut alloc_fresh = |next_id: &mut u32| -> ValueId {
+    let alloc_fresh = |next_id: &mut u32| -> ValueId {
         let v = ValueId(*next_id);
         *next_id += 1;
         v
@@ -2415,3 +2391,6 @@ fn _unused(_m: &DataModel, _t: &Type) {
     let _ = align_of;
     let _ = size_of;
 }
+
+#[cfg(test)]
+mod tests;

@@ -10,10 +10,6 @@
 
 use crate::token::{CharKind, NumLit, SourceMap, Span, TokKind, Token};
 
-pub fn tokenize(src: &str, file: u32, map: &SourceMap) -> Result<Vec<Token>, String> {
-    Lexer::new(src, file, map, false, false, false).run()
-}
-
 pub fn tokenize_asm(src: &str, file: u32, map: &SourceMap, assembly: bool, hash_comment: bool, dollar_ident: bool) -> Result<Vec<Token>, String> {
     Lexer::new(src, file, map, assembly, hash_comment, dollar_ident).run()
 }
@@ -1176,3 +1172,6 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 }
+
+#[cfg(test)]
+mod tests;
