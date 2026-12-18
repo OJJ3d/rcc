@@ -471,15 +471,23 @@ fn fold_terminators(f: &mut IrFunction) -> bool {
 }
 
 fn optimize_function(f: &mut IrFunction, model: &DataModel) {
+    let off: std::collections::HashSet<String> = std::env::var("RCC_OPT_OFF")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+    let off_funcs: std::collections::HashSet<String> = std::env::var("RCC_OPT_OFF_FUNCS")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
+    let fn_off = off_funcs.contains(f.name.as_str());
+    let on = |name: &str| !off.contains(name) && !fn_off;
     for _ in 0..2 {
-        mem2reg(f, model);
+        if on("mem2reg") { mem2reg(f, model); }
         for _ in 0..12 {
-            let mut changed = fold_pass(f, model);
-            changed |= fold_terminators(f);
-            changed |= simplify_condbr(f);
-            changed |= copy_propagate(f, model);
-            changed |= trivial_phi(f);
-            changed |= merge_trivial_blocks(f);
+            let mut changed = if on("fold") { fold_pass(f, model) } else { false };
+            if on("foldterm") { changed |= fold_terminators(f); }
+            if on("simplifycond") { changed |= simplify_condbr(f); }
+            if on("copyprop") { changed |= copy_propagate(f, model); }
+            if on("trivialphi") { changed |= trivial_phi(f); }
+            if on("mergeblocks") { changed |= merge_trivial_blocks(f); }
             if changed {
                 // Also drops phi incoming edges from folded-away branch
                 // predecessors, so single-predecessor phis collapse on the
@@ -495,6 +503,7 @@ fn optimize_function(f: &mut IrFunction, model: &DataModel) {
     // Cross-block simplification: distribute branches on boolean-result
     // phis and coalesce linear blocks (which exposes branch-on-phi and
     // comparison/branch fusion), then rerun local simplification.
+    if on("xblock") {
     for _ in 0..48 {
         let pushed = push_condbr_through_phi(f);
         let merged = if pushed { false } else { merge_trivial_blocks(f) };
@@ -518,6 +527,7 @@ fn optimize_function(f: &mut IrFunction, model: &DataModel) {
                 break;
             }
         }
+    }
     }
     prune_unreachable(f);
 }
