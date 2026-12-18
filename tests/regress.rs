@@ -144,8 +144,39 @@ int main(void) {
 }
 
 #[test]
-fn bundled_headers_define_limits_and_alignas_markers() {
-    // <stdint.h> must define the fast/least limit macros, and <stdalign.h>
+fn setjmp_longjmp_preserves_live_values() {
+    // longjmp returns to the setjmp point along an edge the CFG does not
+    // model: a value live across the setjmp call must not share its home
+    // with a value defined later in the function.
+    let src = r#"
+#include <setjmp.h>
+#include <stdlib.h>
+static jmp_buf *envp;
+static void thrower(void) { longjmp(*envp, 1); }
+static void check(char **newval) {
+  jmp_buf env;
+  envp = &env;
+  if (setjmp(env) == 0) {
+    thrower();
+  } else {
+    if (**newval != 'h') abort();
+    free(*newval);
+    *newval = 0;
+  }
+}
+int main(void) {
+  char *v = strdup("hello");
+  check(&v);
+  if (v != 0) return 1;
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("setjmp_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("setjmp_o2", src, "-O2"), 0);
+}
+
+#[test]
+fn bundled_headers_define_limits_and_alignas_markers() {    // <stdint.h> must define the fast/least limit macros, and <stdalign.h>
     // the C11 compatibility markers.
     let dir = temp_dir("headers");
     let c = dir.join("t.c");

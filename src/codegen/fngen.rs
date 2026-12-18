@@ -283,6 +283,22 @@ impl<'a> FnGen<'a> {
                                     if hit { old_use_after = true; break; }
                                 }
                                 if old_use_after { continue; }
+                                // Phi copies at the end of the predecessor
+                                // also read the phi's old value. If another
+                                // phi of this block takes the old value on
+                                // this edge, its copy would read the shared
+                                // home after the source overwrote it.
+                                let mut edge_use = false;
+                                for pins in &b.instrs {
+                                    if let InstrKind::Phi { incoming } = &pins.kind {
+                                        for (ev, ep) in incoming {
+                                            if ep.0 == pred.0 && pins.id.0 != ev.0 && cast_root(ev.0) == ins.id.0 {
+                                                edge_use = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if edge_use { continue; }
                             }
                             phi_alias.insert(ins.id.0, val.0);
                             used_srcs.insert(val.0);
@@ -329,9 +345,19 @@ impl<'a> FnGen<'a> {
                 entry_defs.insert(i as u32);
             }
         }
+        // setjmp/longjmp: longjmp re-enters the setjmp point along a path the
+        // CFG does not model, so a value live across the setjmp call can be
+        // clobbered by a later definition if their slots are shared. Leave
+        // every home dedicated in functions that use setjmp.
+        let has_setjmp = func.blocks.iter().any(|b| {
+            b.instrs.iter().any(|i| {
+                matches!(&i.kind, InstrKind::ConstGlobal(n, _)
+                    if matches!(n.as_str(), "setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp" | "__builtin_setjmp"))
+            })
+        });
         for (bi, b) in func.blocks.iter().enumerate() {
             for ins in &b.instrs {
-                if is_color_candidate(ins.id.0, &ins.ty) {
+                if !has_setjmp && is_color_candidate(ins.id.0, &ins.ty) {
                     colorable.push(ins.id.0);
                     if matches!(ins.kind, InstrKind::Alloca { count: None }) {
                         def_block_of.insert(ins.id.0, entry_idx);
