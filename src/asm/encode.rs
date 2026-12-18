@@ -1608,6 +1608,35 @@ pub(super) fn emit_vex_rm(out: &mut Vec<u8>, pparts: &mut Vec<PPart>, norm: &Nor
 
 pub(super) fn try_vex(insn: &Insn, norm: &Norm, ctx: Ctx) -> Option<Result<(Vec<u8>, Vec<PPart>), String>> {
     let full = norm.full.as_str();
+    // BMI2 variable shifts: shrx/shlx/sarx share opcode F7 in the 0F38 map.
+    // The shift count travels in VEX.vvvv, the value in r/m and the
+    // destination in ModRM.reg (AT&T order: count, value, dest).
+    let shift_pp = match norm.base.as_str() {
+        "shrx" => Some(3u8),
+        "shlx" => Some(1u8),
+        "sarx" => Some(2u8),
+        _ => None,
+    };
+    if let Some(pp) = shift_pp {
+        let mut out: Vec<u8> = Vec::new();
+        let mut pparts: Vec<PPart> = Vec::new();
+        let bad = || format!("unsupported instruction '{}': bad operands", full);
+        let r: Result<(), String> = (|| {
+            if insn.args.len() != 3 {
+                return Err(bad());
+            }
+            let count = op_reg(&insn.args[0]).ok_or_else(bad)?;
+            let dest = op_reg(&insn.args[2]).ok_or_else(bad)?;
+            let w = norm.eff_size(insn, ctx.is64) == 8;
+            let (code, ext) = reg_code(insn, 2, dest);
+            let plan = plan_rm(insn, 1, &insn.args[1], ctx)?;
+            emit_vex_rm(&mut out, &mut pparts, norm, &plan, code, ext, pp, 2, w, false, count.num(), 0xF7)
+        })();
+        return Some(match r {
+            Ok(()) => Ok((out, pparts)),
+            Err(e) => Err(e),
+        });
+    }
     // name -> (pp, map, load opcode, store opcode, scalar)
     let (pp, map, load, store, scalar): (u8, u8, u8, u8, bool) = match full {
         "vmovaps" => (0, 1, 0x28, 0x29, false),
@@ -1712,6 +1741,10 @@ pub(super) fn try_sse(insn: &Insn, norm: &Norm, ctx: Ctx) -> Option<Result<(Vec<
         "pand" => Some(0xDB), "pandn" => Some(0xDF), "por" => Some(0xEB), "pxor" => Some(0xEF),
         "paddb" => Some(0xFC), "paddw" => Some(0xFD), "paddd" => Some(0xFE), "paddq" => Some(0xD4),
         "psubb" => Some(0xF8), "psubw" => Some(0xF9), "psubd" => Some(0xFA), "psubq" => Some(0xFB),
+        "psubusb" => Some(0xD8), "psubusw" => Some(0xD9),
+        "paddusb" => Some(0xDC), "paddusw" => Some(0xDD),
+        "paddsb" => Some(0xEC), "paddsw" => Some(0xED),
+        "psubsb" => Some(0xE8), "psubsw" => Some(0xE9),
         "pcmpeqb" => Some(0x74), "pcmpeqw" => Some(0x75), "pcmpeqd" => Some(0x76),
         "pcmpgtb" => Some(0x64), "pcmpgtw" => Some(0x65), "pcmpgtd" => Some(0x66),
         "pmulhw" => Some(0xE5), "pmullw" => Some(0xD5), "pmuludq" => Some(0xF4),

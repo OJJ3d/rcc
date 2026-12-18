@@ -262,6 +262,15 @@ impl<'a> FnGen<'a> {
                 // by the prologue (required for declarations skipped by
                 // goto/switch). Entry-block allocas emit their address here.
                 let in_entry = self.instr_pos.get(&id.0).map(|&(bi, _)| bi == 0).unwrap_or(true);
+                if let Some(&(disp, al)) = self.over_aligned.get(&id.0) {
+                    if !in_entry {
+                        return;
+                    }
+                    self.emit("lea", pw, vec![mem_rbp(disp + al as i64 - 1), Operand::Reg(Reg::RAX)]);
+                    self.emit("and", pw, vec![Operand::Imm(-(al as i64)), Operand::Reg(Reg::RAX)]);
+                    self.store_val(id, Reg::RAX, pw);
+                    return;
+                }
                 if self.alloca_storage.contains_key(&id.0) && !in_entry {
                     return;
                 }
@@ -275,11 +284,13 @@ impl<'a> FnGen<'a> {
             Some(cnt) => {
                 let elem = alloca_elem_ty(rty);
                 let esz = ty_size(&elem, self.ctx.model, self.ctx.structs).max(1);
+                // Honor the element's alignment (over-aligned VLAs included).
+                let al = align_of(&elem, self.ctx.model, self.ctx.structs).max(16) as i64;
                 self.load_val(cnt, Reg::RAX, pw);
                 self.load_imm(Reg::RCX, esz as i128, pw);
                 self.emit("imul", pw, vec![Operand::Reg(Reg::RCX), Operand::Reg(Reg::RAX)]);
-                self.emit("add", pw, vec![Operand::Imm(15), Operand::Reg(Reg::RAX)]);
-                self.emit("and", pw, vec![Operand::Imm(-16), Operand::Reg(Reg::RAX)]);
+                self.emit("add", pw, vec![Operand::Imm(al - 1), Operand::Reg(Reg::RAX)]);
+                self.emit("and", pw, vec![Operand::Imm(-al), Operand::Reg(Reg::RAX)]);
                 self.emit("sub", pw, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RSP)]);
                 self.mov_rr(Reg::RAX, Reg::RSP, pw);
                 self.store_val(id, Reg::RAX, pw);

@@ -599,6 +599,10 @@ struct FnGen<'a> {
     symbol: AsmSymbol,
     homes: std::collections::HashMap<u32, i64>,
     alloca_storage: std::collections::HashMap<u32, i64>,
+    /// Static allocas whose alignment exceeds the frame's 16-byte guarantee:
+    /// value id -> (reserved region displacement, required alignment). The
+    /// pointer is computed at runtime as `(rbp + disp + al - 1) & -al`.
+    over_aligned: std::collections::HashMap<u32, (i64, usize)>,
     val_ty: std::collections::HashMap<u32, Type>,
     instr_pos: std::collections::HashMap<u32, (usize, usize)>,
     block_labels: std::collections::HashMap<u32, String>,

@@ -261,6 +261,30 @@ fn vex_moves_match_gas() {
 }
 
 #[test]
+fn bmi2_shifts_match_gas() {
+    let f = obj(".text\n\
+        \tshrxq %rsi, %rdi, %rax\n\
+        \tshrxl %esi, %edi, %eax\n\
+        \tshlxq %rsi, %rdi, %rax\n\
+        \tshlxl %esi, %edi, %eax\n\
+        \tsarxq %rsi, %rdi, %rax\n\
+        \tsarxl %esi, %edi, %eax\n\
+        \tshrxq %r14, 8(%r12,%r13,4), %r15\n\
+        \tshlxq %r8, (%rax), %r9\n", Arch::X86_64);
+    let expected: &[u8] = &[
+        0xc4, 0xe2, 0xcb, 0xf7, 0xc7,
+        0xc4, 0xe2, 0x4b, 0xf7, 0xc7,
+        0xc4, 0xe2, 0xc9, 0xf7, 0xc7,
+        0xc4, 0xe2, 0x49, 0xf7, 0xc7,
+        0xc4, 0xe2, 0xca, 0xf7, 0xc7,
+        0xc4, 0xe2, 0x4a, 0xf7, 0xc7,
+        0xc4, 0x02, 0x8b, 0xf7, 0x7c, 0xac, 0x08,
+        0xc4, 0x62, 0xb9, 0xf7, 0x08,
+    ];
+    assert_eq!(sec(&f, ".text").data, expected);
+}
+
+#[test]
 fn fill_rept_absolute_stride() {
     let f = obj(".text\ntable:\ni = 0\n.rept 3\n\tpushq $i\n\tjmp common\ni = i + 1\n\t.fill table + i*9 - ., 1, 0xcc\n.endr\ncommon:\n\tret\n", Arch::X86_64);
     let d = &sec(&f, ".text").data;

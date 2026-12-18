@@ -20,6 +20,7 @@ impl<'a> FnGen<'a> {
             },
             homes: std::collections::HashMap::new(),
             alloca_storage: std::collections::HashMap::new(),
+            over_aligned: std::collections::HashMap::new(),
             val_ty: std::collections::HashMap::new(),
             instr_pos: std::collections::HashMap::new(),
             block_labels: std::collections::HashMap::new(),
@@ -450,10 +451,18 @@ impl<'a> FnGen<'a> {
                     let elem = alloca_elem_ty(&ins.ty);
                     let esz = ty_size(&elem, ctx.model, ctx.structs).max(1);
                     let sz = align_up(esz, ptr_sz);
-                    let al = align_of(&elem, ctx.model, ctx.structs).min(16).max(1);
-                    let d = alloc(&mut used, sz, al);
-                    objs.push((d, sz, al));
-                    g.alloca_storage.insert(ins.id.0, d);
+                    let al_raw = align_of(&elem, ctx.model, ctx.structs).max(1);
+                    let al = al_raw.min(16);
+                    // Objects aligned beyond the frame's 16-byte guarantee
+                    // get slop and a runtime-aligned address (`lea; and`).
+                    let pad = if al_raw > 16 { al_raw - 1 } else { 0 };
+                    let d = alloc(&mut used, sz + pad, al);
+                    objs.push((d, sz + pad, al));
+                    if al_raw > 16 {
+                        g.over_aligned.insert(ins.id.0, (d, al_raw));
+                    } else {
+                        g.alloca_storage.insert(ins.id.0, d);
+                    }
                 }
             }
         }

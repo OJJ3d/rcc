@@ -102,3 +102,74 @@ int main(void) {
     assert_eq!(compile_and_run("ld_literal_o0", src, "-O0"), 0);
     assert_eq!(compile_and_run("ld_literal_o2", src, "-O2"), 0);
 }
+
+#[test]
+fn builtin_stpcpy_returns_end_pointer() {
+    // __builtin_stpcpy must be typed as returning char*, not int: the result
+    // is the end of the copied string, and truncating it to 32 bits yields a
+    // wild pointer.
+    let src = r#"
+char *__builtin_stpcpy(char *, const char *);
+int main(void) {
+  char dst[20];
+  char *end = __builtin_stpcpy(dst, "Hello");
+  if (dst[0] != 'H' || dst[4] != 'o' || dst[5] != 0) return 1;
+  if (end != dst + 5) return 2;
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("stpcpy_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("stpcpy_o2", src, "-O2"), 0);
+}
+
+#[test]
+fn over_aligned_locals_are_aligned() {
+    // The frame is only 16-byte aligned, so objects with larger alignment
+    // need an address rounded up at runtime.
+    let src = r#"
+int main(void) {
+  _Alignas(64) char buf[100];
+  _Alignas(32) int x = 5;
+  buf[0] = 1;
+  buf[99] = 2;
+  if (((unsigned long)buf) % 64 != 0) return 1;
+  if (((unsigned long)&x) % 32 != 0) return 2;
+  if (x != 5) return 3;
+  if (buf[0] != 1 || buf[99] != 2) return 4;
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("overalign_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("overalign_o2", src, "-O2"), 0);
+}
+
+#[test]
+fn bundled_headers_define_limits_and_alignas_markers() {
+    // <stdint.h> must define the fast/least limit macros, and <stdalign.h>
+    // the C11 compatibility markers.
+    let dir = temp_dir("headers");
+    let c = dir.join("t.c");
+    let exe = dir.join("t");
+    std::fs::write(&c, r#"
+#include <stdint.h>
+#include <stdalign.h>
+int main(void) {
+  if (INT_FAST64_MAX != 9223372036854775807LL) return 1;
+  if (INT_FAST32_MAX != 9223372036854775807L) return 2;
+  if (UINT_FAST8_MAX != 255) return 3;
+  if (INT_LEAST16_MAX != 32767) return 4;
+  if (__alignas_is_defined != 1 || __alignof_is_defined != 1) return 5;
+  return 0;
+}
+"#).unwrap();
+    let inc = format!("{}/include", env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(rcc())
+        .arg(&c).arg("-o").arg(&exe)
+        .env("RCC_INCLUDE", inc)
+        .output()
+        .expect("spawn rcc");
+    assert!(out.status.success(), "rcc failed: {}", String::from_utf8_lossy(&out.stderr));
+    let code = Command::new(&exe).status().expect("run").code().unwrap_or(-1);
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(code, 0);
+}

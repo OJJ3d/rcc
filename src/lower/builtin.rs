@@ -749,7 +749,8 @@ impl<'a> Lowerer<'a> {
                 (v, ity)
             }
             "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128"
-            | "ia32_aesimc128" | "ia32_aeskeygenassist128" | "ia32_pclmulqdq128" => {
+            | "ia32_aesimc128" | "ia32_aeskeygenassist128" | "ia32_pclmulqdq128"
+            | "ia32_pmovmskb128" | "ia32_psubusb128" => {
                 self.eval_x86_vec_builtin(key, args, span)
             }
             k if k.ends_with("_overflow") || k.ends_with("_overflow_p") => self.eval_overflow(k, args, span),
@@ -757,6 +758,7 @@ impl<'a> Lowerer<'a> {
                 // ordinary libcall under the stripped name
                 let ret_ty = match key {
                     "memcpy" | "memmove" | "memset" | "strcpy" | "strcat" | "strncpy" | "strncat" => Type::ptr(Type::void()),
+                    "stpcpy" | "stpncpy" => Type::ptr(Type::int(8, true)),
                     "strlen" | "strnlen" => self.size_ty(),
                     _ => Type::int(32, true),
                 };
@@ -790,7 +792,7 @@ impl<'a> Lowerer<'a> {
             None
         };
         let vec_args: Vec<&Expr> = match key {
-            "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128" | "ia32_pclmulqdq128" => args.iter().take(2).collect(),
+            "ia32_aesdec128" | "ia32_aesdeclast128" | "ia32_aesenc128" | "ia32_aesenclast128" | "ia32_pclmulqdq128" | "ia32_psubusb128" => args.iter().take(2).collect(),
             _ => args.iter().take(1).collect(),
         };
         let mut vty = default_vty.clone();
@@ -808,7 +810,10 @@ impl<'a> Lowerer<'a> {
             self.store_val(p, *v, t, span);
             ptrs.push(p);
         }
-        let out = self.alloca_temp(&vty, span);
+        // pmovmskb produces a scalar mask, every other intrinsic produces a
+        // vector of the first argument's type.
+        let rty = if key == "ia32_pmovmskb128" { Type::int(32, true) } else { vty.clone() };
+        let out = self.alloca_temp(&rty, span);
         ptrs.push(out);
         let imm: i64 = imm_arg.as_ref().and_then(|e| self.const_int_of(e)).unwrap_or(0) as i64;
         let template = match key {
@@ -824,6 +829,8 @@ impl<'a> Lowerer<'a> {
             "ia32_aesimc128" => "movups %0, %%xmm0\n\taesimc %%xmm0, %%xmm0\n\tmovups %%xmm0, %1".to_string(),
             "ia32_aeskeygenassist128" => format!("movups %0, %%xmm0\n\taeskeygenassist ${}, %%xmm0, %%xmm0\n\tmovups %%xmm0, %1", imm),
             "ia32_pclmulqdq128" => format!("movups %0, %%xmm0\n\tmovups %1, %%xmm1\n\tpclmulqdq ${}, %%xmm1, %%xmm0\n\tmovups %%xmm0, %2", imm),
+            "ia32_psubusb128" => "movups %0, %%xmm0\n\tmovups %1, %%xmm1\n\tpsubusb %%xmm1, %%xmm0\n\tmovups %%xmm0, %2".to_string(),
+            "ia32_pmovmskb128" => "movups %0, %%xmm0\n\tpmovmskb %%xmm0, %%eax\n\tmovl %%eax, %1".to_string(),
             _ => String::new(),
         };
         let inputs: Vec<(String, Option<String>, ValueId)> =
@@ -840,7 +847,7 @@ impl<'a> Lowerer<'a> {
             Type::void(),
             span,
         );
-        self.load_val(out, &vty, span)
+        self.load_val(out, &rty, span)
     }
 
     pub(super) fn eval_overflow(&mut self, key: &str, args: &[Expr], span: Span) -> (ValueId, Type) {

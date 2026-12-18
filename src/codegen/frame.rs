@@ -144,6 +144,20 @@ impl<'a> FnGen<'a> {
             self.emit("lea", pw, vec![mem_rbp(disp), Operand::Reg(Reg::RAX)]);
             self.store_val(ValueId(bid), Reg::RAX, pw);
         }
+        // Over-aligned objects: the frame is only 16-byte aligned, so their
+        // address is rounded up to the required alignment at runtime.
+        let mut over: Vec<(u32, i64, usize)> = self
+            .over_aligned
+            .iter()
+            .filter(|(k, _)| self.instr_pos.get(*k).map(|&(bi, _)| bi != 0).unwrap_or(true))
+            .map(|(&k, &(d, al))| (k, d, al))
+            .collect();
+        over.sort_by_key(|&(bid, _, _)| bid);
+        for (bid, disp, al) in over {
+            self.emit("lea", pw, vec![mem_rbp(disp + al as i64 - 1), Operand::Reg(Reg::RAX)]);
+            self.emit("and", pw, vec![Operand::Imm(-(al as i64)), Operand::Reg(Reg::RAX)]);
+            self.store_val(ValueId(bid), Reg::RAX, pw);
+        }
     }
 
     pub(super) fn prologue(&mut self) {
