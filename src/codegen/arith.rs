@@ -2,6 +2,27 @@ use super::*;
 use super::regcache::alloca_elem_ty;
 
 impl<'a> FnGen<'a> {
+    /// Store a 10-byte x87 constant into a value's home slot and zero the
+    /// rest of the slot (16 bytes on x86-64, 12 on i386).
+    pub(super) fn store_x87_const(&mut self, id: ValueId, ty: &Type, bytes: [u8; 10]) {
+        let mut off = 0usize;
+        while off < 10 {
+            let w = if off + 4 <= 10 { 4 } else { 2 };
+            let mut v: u32 = 0;
+            for i in 0..w { v |= (bytes[off + i] as u32) << (8 * i); }
+            self.emit("mov", w as u8, vec![Operand::Imm(v as i32 as i64), self.home_off_op(id, off as i64)]);
+            off += w;
+        }
+        self.emit("xor", self.ptr_sz as u8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RAX)]);
+        let sz = ty_size(ty, self.ctx.model, self.ctx.structs);
+        let mut off = 10usize;
+        while off < sz {
+            let w = if sz - off >= self.ptr_sz { self.ptr_sz } else { sz - off };
+            self.emit("mov", w as u8, vec![Operand::Reg(Reg::RAX), self.home_off_op(id, off as i64)]);
+            off += w;
+        }
+    }
+
     pub(super) fn gen_instr(&mut self, ins: &Instr) -> Result<(), String> {
         let id = ins.id;
         if self.fold_ptr_ids.contains(&id.0) {
@@ -46,18 +67,7 @@ impl<'a> FnGen<'a> {
                         // emit_const uses for static initializers), then
                         // zero-fill the rest of the home slot.
                         let bytes = f64_to_x80(*f);
-                        let mut off = 0usize;
-                        while off < 10 {
-                            let w = if off + 4 <= 10 { 4 } else { 2 };
-                            let mut v: u32 = 0;
-                            for i in 0..w { v |= (bytes[off + i] as u32) << (8 * i); }
-                            self.emit("mov", w as u8, vec![Operand::Imm(v as i32 as i64), self.home_off_op(id, off as i64)]);
-                            off += w;
-                        }
-                        self.emit("xor", self.ptr_sz as u8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RAX)]);
-                        let sz = ty_size(&ins.ty, self.ctx.model, self.ctx.structs);
-                        let mut off = 10usize;
-                        while off < sz { let w = if sz - off >= self.ptr_sz { self.ptr_sz } else { sz - off }; self.emit("mov", w as u8, vec![Operand::Reg(Reg::RAX), self.home_off_op(id, off as i64)]); off += w; }
+                        self.store_x87_const(id, &ins.ty, bytes);
                     }
                     _ => {
                         let bits = f.to_bits();
@@ -69,6 +79,26 @@ impl<'a> FnGen<'a> {
                             self.emit("mov", 4, vec![Operand::Imm(bits as u32 as i32 as i64), self.home_op(id)]);
                             self.emit("mov", 4, vec![Operand::Imm((bits >> 32) as u32 as i32 as i64), self.home_off_op(id, 4)]);
                         }
+                    }
+                }
+            }
+            InstrKind::ConstLongDouble(text) => {
+                // Long double literals are rounded from their exact source
+                // text, not from an f64 approximation.
+                if float_bits(&ins.ty) == Some(80) {
+                    let bytes = crate::fpconst::x87_bytes(text)
+                        .unwrap_or_else(|| f64_to_x80(text.parse::<f64>().unwrap_or(f64::NAN)));
+                    self.store_x87_const(id, &ins.ty, bytes);
+                } else {
+                    let f: f64 = text.parse().unwrap_or(f64::NAN);
+                    let bits = f.to_bits();
+                    if self.is64 {
+                        self.load_imm(Reg::RAX, bits as u64 as i128, 8);
+                        self.emit("movq", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::XMM0)]);
+                        self.store_float_val(id, Reg::XMM0);
+                    } else {
+                        self.emit("mov", 4, vec![Operand::Imm(bits as u32 as i32 as i64), self.home_op(id)]);
+                        self.emit("mov", 4, vec![Operand::Imm((bits >> 32) as u32 as i32 as i64), self.home_off_op(id, 4)]);
                     }
                 }
             }

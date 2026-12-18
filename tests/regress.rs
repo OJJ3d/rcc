@@ -73,3 +73,32 @@ int main(void) {
     assert_eq!(compile_and_run("double_postinc", src, "-O2"), 0);
     assert_eq!(compile_and_run("double_postinc_o0", src, "-O0"), 0);
 }
+
+#[test]
+fn long_double_literals_keep_extended_precision() {
+    // Long double literals must be rounded from their exact decimal value
+    // into the x87 80-bit format, not widened from an f64. The low bits are
+    // what SQLite's atof1 test compares bit-for-bit.
+    let src = r#"
+int main(void) {
+  long double a = 1.0e-100L;
+  long double b = 0.1L;
+  /* A widened double converts to itself: no extra precision at all. */
+  if ((long double)(double)a == a) return 1;
+  if ((long double)(double)b == b) return 2;
+  /* Sanity: the values are still right to double precision. */
+  if (!((double)a < 1.1e-100 && (double)a > 0.9e-100)) return 3;
+  if (!((double)b < 0.11 && (double)b > 0.09)) return 4;
+#if defined(__x86_64__) || defined(__i386__)
+  {
+    unsigned char *p = (unsigned char *)&a;
+    /* gcc: 3eb2dff9772470297ebd, stored little-endian mantissa first. */
+    if (p[0] != 0xbd || p[1] != 0x7e || p[7] != 0xdf || p[8] != 0xb2 || p[9] != 0x3e) return 5;
+  }
+#endif
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("ld_literal_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("ld_literal_o2", src, "-O2"), 0);
+}

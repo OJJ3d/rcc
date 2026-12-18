@@ -938,6 +938,7 @@ fn instr_operands_in_kind(k: &InstrKind) -> Vec<ValueId> {
         InstrKind::InlineAsm { inputs, .. } => inputs.iter().map(|i| i.2).collect(),
         InstrKind::ConstInt(_)
         | InstrKind::ConstFloat(_)
+        | InstrKind::ConstLongDouble(_)
         | InstrKind::ConstGlobal(..)
         | InstrKind::ConstReg(_)
         | InstrKind::ConstBlockAddr(..)

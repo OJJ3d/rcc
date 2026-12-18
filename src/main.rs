@@ -105,6 +105,7 @@ mod backend;
 mod codegen;
 mod dwarf;
 mod elf;
+mod fpconst;
 mod ir;
 mod lexer;
 mod linker;

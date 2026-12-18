@@ -60,6 +60,7 @@ fn push_instr_operands(k: &InstrKind, out: &mut Vec<ValueId>) {
     match k {
         InstrKind::ConstInt(_)
         | InstrKind::ConstFloat(_)
+        | InstrKind::ConstLongDouble(_)
         | InstrKind::ConstGlobal(..)
         | InstrKind::ConstReg(_)
         | InstrKind::ConstBlockAddr(..)
@@ -522,33 +523,7 @@ fn norm_ty(ty: &Type, structs: &StructTable) -> Type {
 }
 
 fn f64_to_f128_bytes(f: f64) -> [u8; 16] {
-    // IEEE binary64 -> binary128 conversion for long double initializers.
-    let bits = f.to_bits();
-    let sign = (bits >> 63) & 1;
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    let frac = bits & ((1u64 << 52) - 1);
-    let mut hi: u64 = 0;
-    let mut lo: u64 = 0;
-    if exp == 0x7ff {
-        // Inf / NaN
-        let mant = if frac == 0 { 0u128 } else { (1u128 << 111) | ((frac as u128) << 60) };
-        hi = ((sign as u64) << 63) | (0x7fffu64 << 48) | ((mant >> 64) as u64 & 0xffff_ffff_ffff);
-        lo = mant as u64;
-    } else if exp == 0 && frac == 0 {
-        hi = (sign as u64) << 63;
-    } else if exp == 0 {
-        // subnormal double: approximate as zero (rare)
-        hi = (sign as u64) << 63;
-    } else {
-        let ne = (exp - 1023 + 16383) as u64;
-        let mant: u128 = ((1u128 << 52) | frac as u128) << 60; // 113 bits total in low 112?
-        hi = ((sign as u64) << 63) | (ne << 48) | ((mant >> 64) as u64 & 0xffff_ffff_ffff);
-        lo = mant as u64;
-    }
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&lo.to_le_bytes());
-    out[8..].copy_from_slice(&hi.to_le_bytes());
-    out
+    crate::fpconst::f64_to_binary128(f)
 }
 
 pub fn compile(ir: &IrModule, tgt: &TargetInfo, structs: &StructTable, model: &DataModel, opts: &CodeGenOpts) -> Result<String, String> {
@@ -2305,6 +2280,16 @@ impl<'a> FnGen<'a> {
                     self.w(&format!("\tli t0, {}", *v as i64));
                     self.store_int_home(id, "t0");
                 }
+            }
+            InstrKind::ConstLongDouble(text) => {
+                let bytes = crate::fpconst::binary128_bytes(text)
+                    .unwrap_or_else(|| f64_to_f128_bytes(text.parse::<f64>().unwrap_or(f64::NAN)));
+                let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as i64;
+                let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap()) as i64;
+                self.w(&format!("\tli t0, {}", lo));
+                self.mem_op("sd", "t0", "s0", self.home_off(id));
+                self.w(&format!("\tli t0, {}", hi));
+                self.mem_op("sd", "t0", "s0", self.home_off(id) + 8);
             }
             InstrKind::ConstFloat(f) => {
                 let bits = float_bits(&rty).unwrap_or(64);

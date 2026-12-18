@@ -1051,7 +1051,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         match &e.kind {
-            ExprKind::Num { ty, uval, fval } => {
+            ExprKind::Num { ty, uval, fval, .. } => {
                 let exp_float = expected.map(|t| t.is_float()).unwrap_or(false);
                 if ty.is_float() || exp_float {
                     if ty.is_float() {

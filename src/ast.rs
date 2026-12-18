@@ -304,7 +304,9 @@ pub struct Expr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
     /// Numeric literal fully resolved by parser (type chosen per C rules).
-    Num { ty: Type, uval: u128, fval: f64 },
+    /// `text` keeps the literal's spelling for `long double`, whose value
+    /// cannot be represented exactly in `fval`.
+    Num { ty: Type, uval: u128, fval: f64, text: Option<String> },
     StrLit { bytes: Vec<u8>, ty: Type },
     Ident(String),
     Binary { op: BinOp, lhs: Box<Expr>, rhs: Box<Expr> },
@@ -1137,7 +1139,7 @@ pub fn const_eval_int(
     model: &DataModel,
 ) -> Option<i128> {
     match &e.kind {
-        ExprKind::Num { ty, uval, fval } => {
+        ExprKind::Num { ty, uval, fval, .. } => {
             if ty.is_float() {
                 Some(*fval as i128)
             } else {
@@ -1394,7 +1396,7 @@ pub fn const_eval_float(
     model: &DataModel,
 ) -> Option<f64> {
     match &e.kind {
-        ExprKind::Num { ty, uval, fval } => {
+        ExprKind::Num { ty, uval, fval, .. } => {
             if ty.is_float() {
                 // Float literals carry the f64 decimal parse; round to the
                 // literal's own width (f32 suffix literals) so static-init

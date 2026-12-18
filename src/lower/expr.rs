@@ -369,9 +369,14 @@ impl<'a> Lowerer<'a> {
             return (lv.addr, Type::ptr(ty0.clone()));
         }
         match &e.kind {
-            ExprKind::Num { ty, uval, fval } => {
+            ExprKind::Num { ty, uval, fval, text } => {
                 if ty.is_float() {
-                    let v = self.const_float(*fval, ty.clone(), span);
+                    let v = match text {
+                        Some(t) if matches!(ty.kind, TypeKind::Float { bits: 80 }) => {
+                            self.emit(InstrKind::ConstLongDouble(t.clone()), ty.clone(), span)
+                        }
+                        _ => self.const_float(*fval, ty.clone(), span),
+                    };
                     (v, ty.clone())
                 } else {
                     let bits = ty_bits(ty, &self.model, self.structs());

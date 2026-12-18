@@ -6,6 +6,7 @@ fn push_instr_operands(k: &InstrKind, out: &mut Vec<ValueId>) {
     match k {
         InstrKind::ConstInt(_)
         | InstrKind::ConstFloat(_)
+        | InstrKind::ConstLongDouble(_)
         | InstrKind::ConstGlobal(..)
         | InstrKind::ConstReg(_)
         | InstrKind::ConstBlockAddr(..)

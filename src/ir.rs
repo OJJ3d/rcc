@@ -56,6 +56,10 @@ pub struct AsmOut {
 pub enum InstrKind {
     ConstInt(i128),
     ConstFloat(f64),
+    /// A `long double` literal, kept as its source spelling so each target
+    /// can round it to its own extended format (x87 binary80, binary128, ...)
+    /// without passing through f64.
+    ConstLongDouble(String),
     ConstGlobal(String, i64),
     /// Current value of a register-asm variable (`register T x asm("rsp")`).
     ConstReg(String),

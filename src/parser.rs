@@ -502,7 +502,7 @@ impl<'a> Parser<'a> {
         let e = self.parse_assign()?;
         Ok(match &e.kind {
             ExprKind::Ident(n) => AttrArg::Ident(n.clone()),
-            ExprKind::Num { ty, uval, fval } => if ty.is_float() { AttrArg::Num(*fval as i128) } else { AttrArg::Num(*uval as i128) },
+            ExprKind::Num { ty, uval, fval, .. } => if ty.is_float() { AttrArg::Num(*fval as i128) } else { AttrArg::Num(*uval as i128) },
             ExprKind::StrLit { bytes, .. } => AttrArg::Str(Self::bytes_to_string(bytes)),
             _ => AttrArg::Expr(e),
         })
@@ -2616,7 +2616,7 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect_punct(")")?;
-        let fallback = fallback.unwrap_or_else(|| Expr::new(ExprKind::Num { ty: Type::int(32, true), uval: 0, fval: 0.0 }, span));
+        let fallback = fallback.unwrap_or_else(|| Expr::new(ExprKind::Num { ty: Type::int(32, true), uval: 0, fval: 0.0, text: None }, span));
         Ok(Expr::new(ExprKind::Generic { controlling: Box::new(controlling), assoc, fallback: Box::new(fallback) }, span))
     }
     fn parse_asm_expr(&mut self) -> R<Expr> {
@@ -2702,7 +2702,7 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
     fn num_expr(&self, ty: Type, uval: u128, span: Span) -> Expr {
-        Expr::new(ExprKind::Num { ty, uval, fval: 0.0 }, span)
+        Expr::new(ExprKind::Num { ty, uval, fval: 0.0, text: None }, span)
     }
     /// Build a runtime size-expression for a type (VLA-aware), for
     /// __builtin_offsetof element scaling.
@@ -2984,20 +2984,23 @@ impl<'a> Parser<'a> {
                     return Err(self.err(&e));
                 }
                 let ty = self.literal_type(&n);
+                // Long double literals keep their spelling: the value needs
+                // more precision than f64 for codegen to round correctly.
+                let text = if matches!(ty.kind, TypeKind::Float { bits: 80 }) { Some(n.raw.clone()) } else { None };
                 let (uval, fval) = if ty.is_float() { (0, n.fval) } else { (n.uval, 0.0) };
                 if n.imaginary {
                     // Imaginary literal: compound complex (0 + value*i).
                     let ety = ty.clone();
                     let cty = self.complex_type(ety.clone());
-                    let zero = Expr::new(ExprKind::Num { ty: ety.clone(), uval: 0, fval: 0.0 }, span);
-                    let val = Expr::new(ExprKind::Num { ty: ety, uval, fval }, span);
+                    let zero = Expr::new(ExprKind::Num { ty: ety.clone(), uval: 0, fval: 0.0, text: None }, span);
+                    let val = Expr::new(ExprKind::Num { ty: ety, uval, fval, text: text.clone() }, span);
                     let init = Initializer::List(vec![
                         crate::ast::InitItem { path: Vec::new(), value: Initializer::Expr(zero) },
                         crate::ast::InitItem { path: Vec::new(), value: Initializer::Expr(val) },
                     ]);
                     return Ok(Expr::new(ExprKind::CompoundLit { ty: cty, init: Box::new(init) }, span));
                 }
-                Ok(Expr::new(ExprKind::Num { ty, uval, fval }, span))
+                Ok(Expr::new(ExprKind::Num { ty, uval, fval, text }, span))
             }
             Some(TokKind::CharLit { value, kind }) => {
                 self.bump();
@@ -3007,7 +3010,7 @@ impl<'a> Parser<'a> {
                     CharKind::Utf16 => Type::int(16, false),
                     CharKind::Utf32 => Type::int(32, false),
                 };
-                Ok(Expr::new(ExprKind::Num { ty, uval: value as u128, fval: 0.0 }, span))
+                Ok(Expr::new(ExprKind::Num { ty, uval: value as u128, fval: 0.0, text: None }, span))
             }
             Some(TokKind::StringLit { .. }) => self.string_expr(),
             Some(TokKind::Ident(name)) => {

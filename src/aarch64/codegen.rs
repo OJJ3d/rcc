@@ -1617,6 +1617,17 @@ impl<'a> FnGen<'a> {
                 }
                 self.store_raw_x(id, "x9")?;
             }
+            InstrKind::ConstLongDouble(text) => {
+                let bytes = crate::fpconst::binary128_bytes(text).unwrap_or_else(|| {
+                    crate::fpconst::f64_to_binary128(text.parse::<f64>().unwrap_or(f64::NAN))
+                });
+                let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+                self.emit_mov_imm("x9", lo);
+                self.store_raw_x(id, "x9")?;
+                self.emit_mov_imm("x9", hi);
+                self.store_bytes_at(self.disp_of(id)?, 8, 8, "x9")?;
+            }
             InstrKind::ConstFloat(f) => {
                 let bits = float_bits_of(&ty).unwrap_or(64);
                 let raw = if bits == 32 {
@@ -3761,6 +3772,7 @@ fn push_instr_operands(k: &InstrKind, out: &mut Vec<ValueId>) {
     match k {
         InstrKind::ConstInt(_)
         | InstrKind::ConstFloat(_)
+        | InstrKind::ConstLongDouble(_)
         | InstrKind::ConstGlobal(..)
         | InstrKind::ConstReg(_)
         | InstrKind::ConstBlockAddr(..)
