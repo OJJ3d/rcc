@@ -36,6 +36,7 @@ impl<'a> FnGen<'a> {
             trampolines: Vec::new(),
             known_addr: std::collections::HashMap::new(),
             fold_ptr_ids: std::collections::HashSet::new(),
+            phi_homes: std::collections::HashSet::new(),
         };
         // value types + blocks
         for (i, p) in func.params.iter().enumerate() {
@@ -171,6 +172,42 @@ impl<'a> FnGen<'a> {
                 }
             }
         }
+        // Bit-preserving scalar casts can share their source's home slot;
+        // their codegen is skipped and both values read/write the same bytes.
+        let mut noop_cast_alias: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        {
+            let scalar = |t: &Type| matches!(t.kind,
+                TypeKind::Int { .. } | TypeKind::Enum(_) | TypeKind::Pointer(_) | TypeKind::Float { .. });
+            for b in &func.blocks {
+                for ins in &b.instrs {
+                    let InstrKind::Cast(ck, a) = &ins.kind else { continue };
+                    let ok_kind = matches!(ck,
+                        CastKind::BitCast | CastKind::PtrToInt | CastKind::IntToPtr
+                        | CastKind::Trunc | CastKind::ExtS | CastKind::ExtU | CastKind::FPToFP);
+                    if !ok_kind { continue; }
+                    let sty = g.val_ty_of(*a);
+                    if !scalar(&sty) || !scalar(&ins.ty) { continue; }
+                    if matches!(ck, CastKind::FPToFP) && !(sty.is_float() && ins.ty.is_float()) { continue; }
+                    if !matches!(ck, CastKind::BitCast | CastKind::FPToFP) && (sty.is_float() || ins.ty.is_float()) { continue; }
+                    let ss = ty_size(&sty, ctx.model, ctx.structs);
+                    let ds = ty_size(&ins.ty, ctx.model, ctx.structs);
+                    if ss == 0 || ss != ds { continue; }
+                    noop_cast_alias.insert(ins.id.0, a.0);
+                }
+            }
+        }
+        // Resolve a value to the root whose home slot it shares through
+        // skipped bit-preserving casts.
+        let cast_root = |v: u32| -> u32 {
+            let mut cur = v;
+            let mut guard = 0;
+            while let Some(&nx) = noop_cast_alias.get(&cur) {
+                if nx == cur || guard > 32 { break; }
+                cur = nx;
+                guard += 1;
+            }
+            cur
+        };
         // Phi coalescing: when a phi's incoming value is a non-phi value used
         // only by that phi, give the phi the same home slot. The defining edge
         // then needs no copy; other incoming edges copy into that slot.
@@ -239,7 +276,7 @@ impl<'a> FnGen<'a> {
                                     if ii <= dii { continue; }
                                     let mut hit = false;
                                     count_instr_operands(&pins.kind, &mut |v| {
-                                        if v == ins.id { hit = true; }
+                                        if cast_root(v.0) == ins.id.0 { hit = true; }
                                     });
                                     if hit { old_use_after = true; break; }
                                 }
@@ -250,30 +287,6 @@ impl<'a> FnGen<'a> {
                             break;
                         }
                     }
-                }
-            }
-        }
-        // Bit-preserving scalar casts can share their source's home slot;
-        // their codegen is skipped and both values read/write the same bytes.
-        let mut noop_cast_alias: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-        {
-            let scalar = |t: &Type| matches!(t.kind,
-                TypeKind::Int { .. } | TypeKind::Enum(_) | TypeKind::Pointer(_) | TypeKind::Float { .. });
-            for b in &func.blocks {
-                for ins in &b.instrs {
-                    let InstrKind::Cast(ck, a) = &ins.kind else { continue };
-                    let ok_kind = matches!(ck,
-                        CastKind::BitCast | CastKind::PtrToInt | CastKind::IntToPtr
-                        | CastKind::Trunc | CastKind::ExtS | CastKind::ExtU | CastKind::FPToFP);
-                    if !ok_kind { continue; }
-                    let sty = g.val_ty_of(*a);
-                    if !scalar(&sty) || !scalar(&ins.ty) { continue; }
-                    if matches!(ck, CastKind::FPToFP) && !(sty.is_float() && ins.ty.is_float()) { continue; }
-                    if !matches!(ck, CastKind::BitCast | CastKind::FPToFP) && (sty.is_float() || ins.ty.is_float()) { continue; }
-                    let ss = ty_size(&sty, ctx.model, ctx.structs);
-                    let ds = ty_size(&ins.ty, ctx.model, ctx.structs);
-                    if ss == 0 || ss != ds { continue; }
-                    noop_cast_alias.insert(ins.id.0, a.0);
                 }
             }
         }
@@ -382,6 +395,15 @@ impl<'a> FnGen<'a> {
         g.frame_size = align_up(used, frame_align);
         g.frame_align = frame_align;
         g.frame_objs = objs;
+        for b in &func.blocks {
+            for ins in &b.instrs {
+                if matches!(ins.kind, InstrKind::Phi { .. }) {
+                    if let Some(&d) = g.homes.get(&ins.id.0) {
+                        g.phi_homes.insert(d);
+                    }
+                }
+            }
+        }
         g.build_known_addrs();
         g.build_fold_ptr_ids();
         g

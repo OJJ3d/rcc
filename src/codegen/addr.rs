@@ -134,7 +134,17 @@ impl<'a> FnGen<'a> {
             depth += 1;
             if depth > 16 { return None; }
         }
-        if depth == 0 { None } else { Some((cur, off)) }
+        if depth == 0 {
+            return None;
+        }
+        // The base is read from its home slot at the use point. A phi's home
+        // slot is mutable: phi coalescing lets the next-iteration incoming
+        // value overwrite it mid-block, and other edges copy into it. Reading
+        // it lazily can therefore observe a later SSA value, so refuse to peel.
+        if self.phi_homes.contains(&self.home_disp(cur)) {
+            return None;
+        }
+        Some((cur, off))
     }
 
     /// Whether a symbol+addend fits the relocation field used for an absolute

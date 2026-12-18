@@ -623,5 +623,6 @@ struct FnGen<'a> {
     trampolines: Vec<AsmItem>,
     known_addr: std::collections::HashMap<u32, KnownAddr>,
     fold_ptr_ids: std::collections::HashSet<u32>,
+    phi_homes: std::collections::HashSet<i64>,
 }
 
