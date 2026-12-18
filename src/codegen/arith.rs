@@ -649,6 +649,10 @@ impl<'a> FnGen<'a> {
         let rw = opsize_ty(rty, self.ctx.model, self.ctx.structs);
         let is_mod = op == BinOp::Mod;
         let rsize = ty_size(rty, self.ctx.model, self.ctx.structs);
+        if self.is64 && rsize == 16 {
+            self.gen_divmod_128(a, b, id, is_mod, signed);
+            return;
+        }
         if !self.is64 && rsize == 8 {
             // i386 64-bit division via libgcc helpers
             let helper = match (is_mod, signed) { (false, true) => "__divdi3", (false, false) => "__udivdi3", (true, true) => "__moddi3", _ => "__umoddi3" };
@@ -689,6 +693,113 @@ impl<'a> FnGen<'a> {
         }
         let src = if is_mod { Reg::RDX } else { Reg::RAX };
         self.store_val(id, src, rw);
+    }
+
+    /// 128-bit division/modulo on x86-64. The divisor's high half is usually
+    /// zero (e.g. numeric.c divides int128 by NBASE), so that case uses the
+    /// hardware divider; otherwise a shift-subtract loop runs.
+    fn gen_divmod_128(&mut self, a: ValueId, b: ValueId, id: ValueId, is_mod: bool, signed: bool) {
+        // dividend: RAX(lo):RDX(hi), divisor: R10(lo):R11(hi),
+        // quotient: RSI(lo):RDI(hi), remainder: R8(lo):R9(hi).
+        self.emit("mov", 8, vec![self.home_off_op(a, 0), Operand::Reg(Reg::RAX)]);
+        self.emit("mov", 8, vec![self.home_off_op(a, 8), Operand::Reg(Reg::RDX)]);
+        self.emit("mov", 8, vec![self.home_off_op(b, 0), Operand::Reg(Reg::R10)]);
+        self.emit("mov", 8, vec![self.home_off_op(b, 8), Operand::Reg(Reg::R11)]);
+        if signed {
+            let skip_a = self.new_label("divti_pa");
+            let skip_b = self.new_label("divti_pb");
+            self.emit("test", 8, vec![Operand::Reg(Reg::RDX), Operand::Reg(Reg::RDX)]);
+            self.jcc("jns", &skip_a);
+            self.emit("not", 8, vec![Operand::Reg(Reg::RAX)]);
+            self.emit("not", 8, vec![Operand::Reg(Reg::RDX)]);
+            self.emit("add", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RAX)]);
+            self.emit("adc", 8, vec![Operand::Imm(0), Operand::Reg(Reg::RDX)]);
+            self.items.push(AsmItem::Label(skip_a));
+            self.emit("test", 8, vec![Operand::Reg(Reg::R11), Operand::Reg(Reg::R11)]);
+            self.jcc("jns", &skip_b);
+            self.emit("not", 8, vec![Operand::Reg(Reg::R10)]);
+            self.emit("not", 8, vec![Operand::Reg(Reg::R11)]);
+            self.emit("add", 8, vec![Operand::Imm(1), Operand::Reg(Reg::R10)]);
+            self.emit("adc", 8, vec![Operand::Imm(0), Operand::Reg(Reg::R11)]);
+            self.items.push(AsmItem::Label(skip_b));
+        }
+        let slow = self.new_label("divti_slow");
+        let done = self.new_label("divti_done");
+        self.emit("test", 8, vec![Operand::Reg(Reg::R11), Operand::Reg(Reg::R11)]);
+        self.jcc("jne", &slow);
+        // Fast path: divisor fits in 64 bits: two hardware divisions.
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RSI)]);
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RDX), Operand::Reg(Reg::RAX)]);
+        self.emit("xor", 8, vec![Operand::Reg(Reg::RDX), Operand::Reg(Reg::RDX)]);
+        self.emit("div", 8, vec![Operand::Reg(Reg::R10)]);
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RDI)]);
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RSI), Operand::Reg(Reg::RAX)]);
+        self.emit("div", 8, vec![Operand::Reg(Reg::R10)]);
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RSI)]);
+        self.emit("mov", 8, vec![Operand::Reg(Reg::RDX), Operand::Reg(Reg::R8)]);
+        self.emit("xor", 8, vec![Operand::Reg(Reg::R9), Operand::Reg(Reg::R9)]);
+        self.jmp(&done);
+        // Slow path: 128 shift-subtract steps.
+        self.items.push(AsmItem::Label(slow));
+        self.emit("xor", 8, vec![Operand::Reg(Reg::RSI), Operand::Reg(Reg::RSI)]);
+        self.emit("xor", 8, vec![Operand::Reg(Reg::RDI), Operand::Reg(Reg::RDI)]);
+        self.emit("xor", 8, vec![Operand::Reg(Reg::R8), Operand::Reg(Reg::R8)]);
+        self.emit("xor", 8, vec![Operand::Reg(Reg::R9), Operand::Reg(Reg::R9)]);
+        self.load_imm(Reg::RCX, 128, 8);
+        let top = self.new_label("divti_loop");
+        let nosub = self.new_label("divti_nosub");
+        let dosub = self.new_label("divti_sub");
+        self.items.push(AsmItem::Label(top.clone()));
+        self.emit("shl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RSI)]);
+        self.emit("rcl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RDI)]);
+        self.emit("shl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RAX)]);
+        self.emit("rcl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RDX)]);
+        self.emit("rcl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::R8)]);
+        self.emit("rcl", 8, vec![Operand::Imm(1), Operand::Reg(Reg::R9)]);
+        self.emit("cmp", 8, vec![Operand::Reg(Reg::R11), Operand::Reg(Reg::R9)]);
+        self.jcc("jb", &nosub);
+        self.jcc("ja", &dosub);
+        self.emit("cmp", 8, vec![Operand::Reg(Reg::R10), Operand::Reg(Reg::R8)]);
+        self.jcc("jb", &nosub);
+        self.items.push(AsmItem::Label(dosub));
+        self.emit("sub", 8, vec![Operand::Reg(Reg::R10), Operand::Reg(Reg::R8)]);
+        self.emit("sbb", 8, vec![Operand::Reg(Reg::R11), Operand::Reg(Reg::R9)]);
+        self.emit("or", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RSI)]);
+        self.items.push(AsmItem::Label(nosub));
+        self.emit("dec", 8, vec![Operand::Reg(Reg::RCX)]);
+        self.jcc("jnz", &top);
+        self.items.push(AsmItem::Label(done));
+        if signed {
+            // Quotient is negative when the operand signs differ, remainder
+            // follows the dividend.
+            let skip_q = self.new_label("divti_sq");
+            let skip_r = self.new_label("divti_sr");
+            self.emit("mov", 8, vec![self.home_off_op(a, 8), Operand::Reg(Reg::RAX)]);
+            self.emit("mov", 8, vec![self.home_off_op(b, 8), Operand::Reg(Reg::RCX)]);
+            self.emit("xor", 8, vec![Operand::Reg(Reg::RCX), Operand::Reg(Reg::RAX)]);
+            self.emit("test", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RAX)]);
+            self.jcc("jns", &skip_q);
+            self.emit("not", 8, vec![Operand::Reg(Reg::RSI)]);
+            self.emit("not", 8, vec![Operand::Reg(Reg::RDI)]);
+            self.emit("add", 8, vec![Operand::Imm(1), Operand::Reg(Reg::RSI)]);
+            self.emit("adc", 8, vec![Operand::Imm(0), Operand::Reg(Reg::RDI)]);
+            self.items.push(AsmItem::Label(skip_q));
+            self.emit("mov", 8, vec![self.home_off_op(a, 8), Operand::Reg(Reg::RAX)]);
+            self.emit("test", 8, vec![Operand::Reg(Reg::RAX), Operand::Reg(Reg::RAX)]);
+            self.jcc("jns", &skip_r);
+            self.emit("not", 8, vec![Operand::Reg(Reg::R8)]);
+            self.emit("not", 8, vec![Operand::Reg(Reg::R9)]);
+            self.emit("add", 8, vec![Operand::Imm(1), Operand::Reg(Reg::R8)]);
+            self.emit("adc", 8, vec![Operand::Imm(0), Operand::Reg(Reg::R9)]);
+            self.items.push(AsmItem::Label(skip_r));
+        }
+        if is_mod {
+            self.emit("mov", 8, vec![Operand::Reg(Reg::R8), self.home_off_op(id, 0)]);
+            self.emit("mov", 8, vec![Operand::Reg(Reg::R9), self.home_off_op(id, 8)]);
+        } else {
+            self.emit("mov", 8, vec![Operand::Reg(Reg::RSI), self.home_off_op(id, 0)]);
+            self.emit("mov", 8, vec![Operand::Reg(Reg::RDI), self.home_off_op(id, 8)]);
+        }
     }
 
     pub(super) fn gen_ld_binop(&mut self, op: BinOp, a: ValueId, b: ValueId, id: ValueId, rty: &Type) {
@@ -799,21 +910,22 @@ impl<'a> FnGen<'a> {
                     }
                     self.store_float_val(id, Reg::XMM0);
                 } else if rty.is_integer() && ty_size(rty, self.ctx.model, self.ctx.structs) > self.ptr_sz {
-                    // Wide negate: negate all chunks descending (lo last),
-                    // then propagate the lo chunk's borrow upward with sbb.
+                    // Wide negate: -(hi:lo) = (~hi:~lo) + 1. Negate the low
+                    // chunk first (its borrow becomes the carry-in), then
+                    // propagate through the higher chunks with not + adc.
                     let pw = self.ptr_sz as u8;
                     let sz = ty_size(rty, self.ctx.model, self.ctx.structs);
                     let chunks = chunks_of(sz, self.ptr_sz);
-                    for (off, w) in chunks.iter().rev().skip(1) {
-                        self.emit("mov", *w, vec![self.home_off_op(a, *off), Operand::Reg(Reg::RAX)]);
-                        self.emit("neg", *w, vec![Operand::Reg(Reg::RAX)]);
-                        self.emit("mov", *w, vec![Operand::Reg(Reg::RAX), self.home_off_op(id, *off)]);
-                    }
                     self.emit("mov", pw, vec![self.home_op(a), Operand::Reg(Reg::RAX)]);
                     self.emit("neg", pw, vec![Operand::Reg(Reg::RAX)]);
                     self.emit("mov", pw, vec![Operand::Reg(Reg::RAX), self.home_op(id)]);
                     for (off, w) in chunks.iter().skip(1) {
-                        self.emit("sbb", *w, vec![Operand::Imm(0), self.home_off_op(id, *off)]);
+                        self.emit("mov", *w, vec![self.home_off_op(a, *off), Operand::Reg(Reg::RAX)]);
+                        self.emit("not", *w, vec![Operand::Reg(Reg::RAX)]);
+                        // CF is set when the low chunk was zero: the high
+                        // chunks need ~hi + (lo == 0), i.e. hi + 1 - CF.
+                        self.emit("sbb", *w, vec![Operand::Imm(-1), Operand::Reg(Reg::RAX)]);
+                        self.emit("mov", *w, vec![Operand::Reg(Reg::RAX), self.home_off_op(id, *off)]);
                     }
                 } else if !self.is64 && ty_size(rty, self.ctx.model, self.ctx.structs) == 8 {
                     self.emit("mov", 4, vec![self.home_off_op(a, 4), Operand::Reg(Reg::RCX)]);

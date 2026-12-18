@@ -176,6 +176,38 @@ int main(void) {
 }
 
 #[test]
+fn wide_integer_division_and_negate() {
+    // 128-bit division/modulo used to emit only a 64-bit idiv, and 128-bit
+    // unary minus left the high half unnegated. numeric.c relies on both.
+    let src = r#"
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+int main(void) {
+  volatile unsigned long z = 0;
+  u128 a = ((u128)0x123456789abcdef0UL << 64) | (0x1122334455667788UL + z);
+  u128 b = ((u128)0xfedcba9876543210UL << 64) | 0x0fedcba987654321UL;
+  if ((unsigned long long)(a / 10000) != 0x08319732dfc0a676ULL) return 1;
+  if ((unsigned long long)((a / 10000) >> 64) != 0x0000774dfd5a630bULL) return 2;
+  if ((unsigned long long)(a % 10000) != 0x1628ULL) return 3;
+  if ((unsigned long long)(b % 10000) != 0xfe1ULL) return 4;
+  u128 m = ((u128)1 << 100) + 12345 + z;
+  if ((unsigned long long)(m / 3) != 0x5555555555556568ULL) return 5;
+  if ((unsigned long long)((m / 3) >> 64) != 0x0000000555555555ULL) return 6;
+  if ((unsigned long long)(m % 3) != 1) return 7;
+  i128 sa = -((i128)0x123456789UL);
+  i128 sq = sa / 10000;
+  if ((long long)sq != -488671) return 8;
+  if ((unsigned long long)((u128)sq >> 64) != 0xffffffffffffffffULL) return 9;
+  i128 n1 = -((i128)1);
+  if ((u128)n1 != ~(u128)0) return 10;
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("wide_div_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("wide_div_o2", src, "-O2"), 0);
+}
+
+#[test]
 fn bundled_headers_define_limits_and_alignas_markers() {    // <stdint.h> must define the fast/least limit macros, and <stdalign.h>
     // the C11 compatibility markers.
     let dir = temp_dir("headers");
