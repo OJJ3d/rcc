@@ -42,9 +42,12 @@ pub fn optimize(m: &mut IrModule, level: OptLevel, model: &DataModel) {
     if level == OptLevel::O0 {
         return;
     }
+    let no_opt = std::env::var_os("RCC_NO_OPT").is_some();
     for f in m.functions.iter_mut() {
+        if no_opt { continue; }
         optimize_function(f, model);
     }
+    if no_opt { return; }
     eliminate_unused_args(m);
     eliminate_dead_inline(m);
 }

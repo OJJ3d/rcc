@@ -3,6 +3,7 @@ use super::*;
 impl<'a> FnGen<'a> {
     pub(super) fn build_known_addrs(&mut self) {
         if self.ctx.opts.opt_level == OptLevel::O0 { return; }
+        if std::env::var_os("RCC_NO_ADDRFOLD").is_some() { return; }
         let ids: Vec<ValueId> = self.func.blocks.iter()
             .flat_map(|b| b.instrs.iter().map(|i| i.id))
             .collect();
@@ -168,6 +169,7 @@ impl<'a> FnGen<'a> {
     /// their own definition skipped.
     pub(super) fn build_fold_ptr_ids(&mut self) {
         if self.ctx.opts.opt_level == OptLevel::O0 { return; }
+        if std::env::var_os("RCC_NO_ADDRFOLD").is_some() { return; }
         let mut total: HashMap<u32, usize> = HashMap::new();
         let mut ptr_uses: HashMap<u32, usize> = HashMap::new();
         for b in &self.func.blocks {
