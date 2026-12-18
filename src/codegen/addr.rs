@@ -144,6 +144,12 @@ impl<'a> FnGen<'a> {
         if self.phi_homes.contains(&self.home_disp(cur)) {
             return None;
         }
+        // A colored slot shared with another value can be overwritten between
+        // this PtrAdd's definition and its use; loading the base lazily would
+        // then read the wrong SSA value. Only peel dedicated home slots.
+        if self.shared_homes.contains(&self.home_disp(cur)) {
+            return None;
+        }
         Some((cur, off))
     }
 

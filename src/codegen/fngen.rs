@@ -37,6 +37,7 @@ impl<'a> FnGen<'a> {
             known_addr: std::collections::HashMap::new(),
             fold_ptr_ids: std::collections::HashSet::new(),
             phi_homes: std::collections::HashSet::new(),
+            shared_homes: std::collections::HashSet::new(),
         };
         // value types + blocks
         for (i, p) in func.params.iter().enumerate() {
@@ -290,6 +291,75 @@ impl<'a> FnGen<'a> {
                 }
             }
         }
+        // Frame-slot coloring: scalar values whose live ranges do not overlap
+        // can share stack slots. Without this every SSA temporary reserves a
+        // permanent frame slot, producing multi-KB frames in large functions
+        // and overflowing small/recursive stacks.
+        let entry_idx = func.blocks.iter().position(|b| b.id.0 == 0).unwrap_or(0);
+        let color_slot = if is64 { 8usize } else { ptr_sz.max(2) };
+        let color_align = color_slot;
+        let mut locked: HashSet<u32> = HashSet::new();
+        for (&k, &v) in &noop_cast_alias {
+            locked.insert(k);
+            locked.insert(v);
+        }
+        for (&k, &v) in &phi_alias {
+            locked.insert(k);
+            locked.insert(v);
+        }
+        let mut colorable: Vec<u32> = Vec::new();
+        let mut def_block_of: HashMap<u32, usize> = HashMap::new();
+        let mut entry_defs: HashSet<u32> = HashSet::new();
+        let is_color_candidate = |vid: u32, ty: &Type| -> bool {
+            if locked.contains(&vid) || ty.is_void() || is_aggregate(ty) || ty.is_vector {
+                return false;
+            }
+            let raw = ty_size(ty, ctx.model, ctx.structs).max(1);
+            let al = align_of(ty, ctx.model, ctx.structs).min(16).max(1);
+            raw <= color_slot && al <= color_align
+        };
+        for (i, p) in func.params.iter().enumerate() {
+            if i386_stack_params.contains_key(&(i as u32)) {
+                continue;
+            }
+            if is_color_candidate(i as u32, &p.ty) {
+                colorable.push(i as u32);
+                def_block_of.insert(i as u32, entry_idx);
+                entry_defs.insert(i as u32);
+            }
+        }
+        for (bi, b) in func.blocks.iter().enumerate() {
+            for ins in &b.instrs {
+                if is_color_candidate(ins.id.0, &ins.ty) {
+                    colorable.push(ins.id.0);
+                    if matches!(ins.kind, InstrKind::Alloca { count: None }) {
+                        def_block_of.insert(ins.id.0, entry_idx);
+                        entry_defs.insert(ins.id.0);
+                    } else {
+                        def_block_of.insert(ins.id.0, bi);
+                    }
+                }
+            }
+        }
+        let mut term_extra_uses: HashMap<u32, Vec<ValueId>> = HashMap::new();
+        for (&bid, plan) in &g.branch_fusions {
+            let vs = match plan {
+                FusedCond::Cmp { a, b, .. } => vec![*a, *b],
+                FusedCond::Load { ptr, .. } => vec![*ptr],
+                FusedCond::Alu { a, b, .. } => vec![*a, *b],
+            };
+            term_extra_uses.insert(bid, vs);
+        }
+        let colors = super::color::color_value_homes(
+            &func.blocks,
+            &colorable,
+            &def_block_of,
+            &entry_defs,
+            entry_idx,
+            &term_extra_uses,
+        );
+        let colorable_set: HashSet<u32> = colorable.iter().copied().collect();
+        let is_colorable = |vid: u32| -> bool { colorable_set.contains(&vid) };
         // frame layout
         let mut used: usize = 0;
         let mut objs: Vec<(i64, usize, usize)> = Vec::new();
@@ -332,12 +402,14 @@ impl<'a> FnGen<'a> {
                 g.homes.insert(i as u32, off);
                 continue;
             }
+            if is_colorable(i as u32) { continue; }
             alloc_val(&mut used, &mut g.homes, &mut objs, i as u32, &p.ty);
         }
         for b in &func.blocks {
             for ins in &b.instrs {
                 if matches!(ins.kind, InstrKind::Phi { .. }) { continue; }
                 if noop_cast_alias.contains_key(&ins.id.0) { continue; }
+                if is_colorable(ins.id.0) { continue; }
                 alloc_val(&mut used, &mut g.homes, &mut objs, ins.id.0, &ins.ty);
             }
         }
@@ -354,7 +426,20 @@ impl<'a> FnGen<'a> {
                         }
                     }
                 }
+                if is_colorable(ins.id.0) { continue; }
                 alloc_val(&mut used, &mut g.homes, &mut objs, ins.id.0, &ins.ty);
+            }
+        }
+        if !colorable.is_empty() {
+            let num_colors = colors.iter().copied().max().unwrap_or(0) + 1;
+            let total = num_colors * color_slot;
+            let base = alloc(&mut used, total, color_align);
+            for c in 0..num_colors {
+                objs.push((base + (c * color_slot) as i64, color_slot, color_align));
+            }
+            for (i, &vid) in colorable.iter().enumerate() {
+                let d = base + (colors[i] * color_slot) as i64;
+                g.homes.insert(vid, d);
             }
         }
         // static alloca storage
@@ -402,6 +487,15 @@ impl<'a> FnGen<'a> {
                         g.phi_homes.insert(d);
                     }
                 }
+            }
+        }
+        {
+            let mut counts: HashMap<i64, usize> = HashMap::new();
+            for &d in g.homes.values() {
+                if d < 0 { *counts.entry(d).or_insert(0) += 1; }
+            }
+            for (d, c) in counts {
+                if c > 1 { g.shared_homes.insert(d); }
             }
         }
         g.build_known_addrs();

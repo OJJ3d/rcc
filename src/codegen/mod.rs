@@ -59,6 +59,7 @@ use std::collections::{HashMap, HashSet};
 use emit::emit_global;
 
 mod fngen;
+mod color;
 mod addr;
 mod frame;
 mod arith;
@@ -624,5 +625,6 @@ struct FnGen<'a> {
     known_addr: std::collections::HashMap<u32, KnownAddr>,
     fold_ptr_ids: std::collections::HashSet<u32>,
     phi_homes: std::collections::HashSet<i64>,
+    shared_homes: std::collections::HashSet<i64>,
 }
 
