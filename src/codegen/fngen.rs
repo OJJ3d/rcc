@@ -368,6 +368,10 @@ impl<'a> FnGen<'a> {
                 }
             }
         }
+        // Debug escape hatch: keep every home dedicated.
+        if std::env::var_os("RCC_NO_COLOR").is_some() {
+            colorable.clear();
+        }
         let mut term_extra_uses: HashMap<u32, Vec<ValueId>> = HashMap::new();
         for (&bid, plan) in &g.branch_fusions {
             let vs = match plan {
