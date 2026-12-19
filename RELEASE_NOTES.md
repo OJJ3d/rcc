@@ -4,13 +4,15 @@ rcc v0.1.1 fixes `_Bool` constant conversions and GNU nested-function trampoline
 
 ## Downloads
 
-The Linux x86-64 archive, `rcc-0.1.1-linux-x86_64.tar.gz`, contains a statically linked compiler, C headers, and license notices. Verify the archive with `sha256sum -c SHA256SUMS` before extracting it. Keep `bin/` and `include/` together. See [Compile your first program](README.md#compile-your-first-program) for the compiler and GCC link commands.
+The Linux x86-64 archive, `rcc-0.1.1-linux-x86_64.tar.gz`, contains a statically linked compiler, C headers, and license notices. Verify the archive with `sha256sum -c SHA256SUMS` before extracting it. Keep `bin/` and `include/` together. The [quick start](README.md#quick-start) shows how to compile and link a freestanding program with rcc alone and how to link a program that uses libc.
 
 The archive provides an x86-64 host executable. The compiler can also emit objects for 32-bit x86, AArch64, and 64-bit RISC-V. The QEMU kernels and guest filesystems are separate from this download.
 
 ## Validation
 
-On x86-64 Linux under WSL, 161 Rust tests and 397 GCC comparison checks passed. The extracted compiler built the README example and passed ELF visibility and relocation checks for x86-64, AArch64, and RISC-V 64. Existing QEMU guest images booted into an interactive terminal on all three architectures. See the [README](README.md#linux-desktop-boot-results) for the terminal output and screenshots.
+On x86-64 Linux under WSL, 161 Rust tests and 397 GCC comparison checks passed. The extracted compiler built both README examples and passed ELF visibility and relocation checks for x86-64, AArch64, and RISC-V 64.
+
+The packaged compiler rebuilt the 20 C files in the Linux 6.9 x86 real-mode setup stage using `-m16`. An image combining that stage with existing kernel components booted under QEMU. Separate existing guest images accepted a fresh keyboard challenge on x86-64, AArch64, and RISC-V 64. The [README](README.md#linux-desktop-boot-results) links the boot, networking, and disk persistence evidence.
 
 ## Roll back
 

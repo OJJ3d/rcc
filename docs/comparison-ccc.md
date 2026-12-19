@@ -12,7 +12,7 @@ rcc and CCC are independent Rust compilers. This compares documented capabilitie
 | DWARF | [Object sections and a source breakpoint verified](validation/toolchain.md#dwarf-debugging) | The source README documents `-g`. |
 | Linux 6.9 | [Booted on three architectures](../README.md#linux-desktop-boot-results); the newly replayed x86 build covers the setup C stage | Anthropic reports bootable kernels on x86, ARM, and RISC-V. |
 | Graphical desktop, networking, and disk persistence | [Guest validation](../README.md#qemu-guest-tests) | Comparable results were not established in the sources below. |
-| Historical recorded AI spend | [$5.90 in OpenCode counters](development-cost.md) | [Just under $20,000 in API costs](https://www.anthropic.com/engineering/building-c-compiler#evaluation) |
-| Historical estimated paid API spend | [$101.89 for the same audited rcc traffic](development-cost.md) | Anthropic reports API cost directly. |
+| Recorded AI spend | [$5.90 in OpenCode counters through the release audit](development-cost.md#release-audit) | [Just under $20,000 in API costs](https://www.anthropic.com/engineering/building-c-compiler#evaluation) |
+| Historical estimated paid API spend | [$101.89 for the original rcc audit only](development-cost.md#original-audit) | Anthropic reports API cost directly. |
 
 Sources: [Anthropic's research report](https://www.anthropic.com/engineering/building-c-compiler), [pinned CCC source](https://github.com/anthropics/claudes-c-compiler/tree/6f1b99acb2f4ec2414592136c2009fe7713deec3), and [CCC Linux build instructions](https://github.com/anthropics/claudes-c-compiler/blob/6f1b99acb2f4ec2414592136c2009fe7713deec3/BUILDING_LINUX.txt).
