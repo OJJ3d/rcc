@@ -1,0 +1,14 @@
+VNC keyboard challenge and independent guest serial responses.
+Fresh challenge values were generated on the host after connecting to each ready desktop.
+
+amd64
+VNC send UTC 2026-12-19T18:27:34.049133+00:00: echo RCC_INPUT_OK 814aa9c72781 $(uname -m) $(tty) | tee /dev/console
+Serial received UTC 2026-12-19T18:27:41.015955+00:00: RCC_INPUT_OK 814aa9c72781 x86_64 /dev/pts/0
+
+arm64
+VNC send UTC 2026-12-19T18:27:34.177770+00:00: echo RCC_INPUT_OK 49ffd0024996 $(uname -m) $(tty) | tee /dev/console
+Serial received UTC 2026-12-19T18:27:41.280535+00:00: RCC_INPUT_OK 49ffd0024996 aarch64 /dev/pts/0
+
+riscv64
+VNC send UTC 2026-12-19T18:27:37.695992+00:00: echo RCC_INPUT_OK a3f3d299861f $(uname -m) $(tty) | tee /dev/console
+Serial received UTC 2026-12-19T18:27:44.734759+00:00: RCC_INPUT_OK a3f3d299861f riscv64 /dev/pts/0
