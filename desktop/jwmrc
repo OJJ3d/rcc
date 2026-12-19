@@ -1,0 +1,5 @@
+<JWM>
+<RootMenu onroot="123"><Program label="Terminal">xterm</Program><Program label="Calculator">xcalc</Program><Program label="Clock">xclock</Program><Program label="Eyes">xeyes</Program><Separator/><Program label="Shut down">/bin/poweroff -f</Program></RootMenu>
+<Desktops width="1" height="1"><Background type="solid">#205060</Background></Desktops>
+<Tray x="0" y="-1" height="36"><TrayButton label="  RCC Linux  ">root:1</TrayButton><TaskList/><Clock format=" %H:%M "/></Tray>
+</JWM>

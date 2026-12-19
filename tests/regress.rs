@@ -321,3 +321,58 @@ int main(void) {
     assert_eq!(compile_and_run("nested_tramp_o0", src, "-O0"), 0);
     assert_eq!(compile_and_run("nested_tramp_o2", src, "-O2"), 0);
 }
+
+#[test]
+fn o2_ucontext_sigsetjmp_preserves_live_values() {
+    let src = r#"
+#define _GNU_SOURCE
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#include <setjmp.h>
+#include <stdint.h>
+#include <ucontext.h>
+typedef struct Coroutine {
+  sigjmp_buf env;
+  void (*entry)(void *);
+  void *entry_arg;
+} Coroutine;
+static sigjmp_buf caller;
+static int ran;
+static void target(void *arg) { if (arg) ran++; }
+static void trampoline(int lo, int hi) {
+  union { void *p; int i[2]; } bits;
+  Coroutine *co;
+  bits.i[0] = lo;
+  bits.i[1] = hi;
+  co = bits.p;
+  if (!sigsetjmp(co->env, 0)) siglongjmp(caller, 1);
+  co->entry(co->entry_arg);
+  siglongjmp(caller, 2);
+}
+int main(void) {
+  Coroutine co = {0};
+  ucontext_t from, to;
+  char stack[65536];
+  union { void *p; int i[2]; } bits;
+  bits.p = &co;
+  if (getcontext(&to)) return 3;
+  to.uc_link = &from;
+  to.uc_stack.ss_sp = stack;
+  to.uc_stack.ss_size = sizeof(stack);
+  to.uc_stack.ss_flags = 0;
+  makecontext(&to, (void (*)(void))trampoline, 2, bits.i[0], bits.i[1]);
+  int state = sigsetjmp(caller, 0);
+  if (state == 0) {
+    swapcontext(&from, &to);
+    return 3;
+  }
+  if (state == 1) {
+    co.entry = target;
+    co.entry_arg = &co;
+    siglongjmp(co.env, 1);
+  }
+  return state == 2 && ran == 1 ? 0 : 1;
+}
+"#;
+    assert_eq!(compile_and_run("ucontext_sigsetjmp", src, "-O2"), 0);
+}

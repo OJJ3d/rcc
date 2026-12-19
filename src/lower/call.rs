@@ -103,7 +103,7 @@ impl<'a> Lowerer<'a> {
             }
             let pname = fd.param_names.get(i).cloned().unwrap_or_default();
             if !pname.is_empty() {
-                self.scopes.last_mut().unwrap().insert(pname, VarInfo { ty: pty, kind: VarKind::Local(addr) });
+                self.scopes.last_mut().unwrap().insert(pname, VarInfo { ty: pty, kind: VarKind::Local(addr, None) });
             }
         }
         let saved_ret = std::mem::replace(&mut self.cur_ret, ret_ty.clone());
@@ -364,7 +364,7 @@ impl<'a> Lowerer<'a> {
             v
         } else if let Some((emitted, s)) = &direct {
             let fty = match s {
-                Some(sg) => Type::func(sg.ret.clone(), sg.params.clone(), sg.variadic),
+                Some(sg) => sg.as_type(),
                 None => Type::func(Type::int(32, true), vec![], true),
             };
             self.const_global(emitted, 0, Type::ptr(fty), span)

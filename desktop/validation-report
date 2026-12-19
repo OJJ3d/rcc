@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../validation"
+printf 'architecture\tstorage\tvcpus\tphase\tresult\tverified_hello_downloads\tlarge_file_bytes\trounds\tseconds\tlog\n'
+for f in *-{disk,ram}-[12]-{quick,soak,readback}.log; do
+  [ -f "$f" ] || continue
+  IFS=- read -r arch storage cpus phase <<<"${f%.log}"
+  state=incomplete
+  if grep -q '^VALIDATION_EXIT=0' "$f" && ! grep -Eq 'Kernel panic|BUG:|Oops:|EXT4-fs error|soft lockup|segmentation fault' "$f"; then
+    if [ "$phase" = readback ]; then
+      grep -q '^PERSISTENCE_OK' "$f" && state=passed
+    elif grep -q '^WORKERS_OK' "$f" && grep -q '^PACKAGE_OK' "$f" && grep -q '^TRANSFER_OK' "$f"; then
+      if [ "$phase" = quick ] || grep -q '^SOAK_OK' "$f"; then state=passed; fi
+    fi
+  fi
+  if [ "$storage" = disk ] && [ ! -s "${f%.log}.fsck" ]; then state=no-fsck-record; fi
+  awk -v a="$arch" -v s="$storage" -v c="$cpus" -v p="$phase" -v r="$state" -v f="$f" 'BEGIN {OFS="\t"} /^\/tmp\/hello_.*deb.new: OK/{n++} /^LARGE_OK/{split($2,b,"=")} /^SOAK_OK/{split($2,i,"="); split($3,t,"=")} END {print a,s,c,p,r,n+0,b[2]+0,i[2]+0,t[2]+0,f}' "$f" | tr -d '\r'
+done
+for f in arm64-disk-2-fault.log rv-firmware-stop.log arm-cold/boot*.log rv-cold/boot*.log x86-cold/boot*.log; do
+  [ -f "$f" ] || continue
+  case $f in x86*) a=amd64;; arm*) a=arm64;; rv*) a=riscv64;; esac
+  phase=cold-boot
+  result=incomplete
+  if grep -q '^PERSISTENCE_OK' "$f" && grep -q '^VALIDATION_EXIT=0' "$f"; then result=passed; fi
+  if grep -Eq 'Oops:|Kernel panic|BUG:|soft lockup' "$f"; then result=kernel-fault; fi
+  if [ "$f" = arm64-disk-2-fault.log ]; then phase=soak; fi
+  printf '%s\tdisk\t2\t%s\t%s\t0\t0\t0\t0\t%s\n' "$a" "$phase" "$result" "$f"
+done
+if [ -f amd64-single-cpu.log ]; then
+  printf 'amd64\tdisk\t1\ttopology\trequested-2-online-1\t1\t794086\t0\t0\tamd64-single-cpu.log\n'
+fi

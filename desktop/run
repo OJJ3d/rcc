@@ -1,0 +1,16 @@
+#!/bin/bash
+set -eu
+source "$(dirname "$0")/machine"
+if ! test -s guest.pid || ! grep -aq "127.0.0.1:$port-" "/proc/$(cat guest.pid)/cmdline" 2>/dev/null; then
+  "$base/desktop/boot" "${1:-riscv64}"
+fi
+export LD_LIBRARY_PATH=$base/vm/host/usr/lib/x86_64-linux-gnu
+for n in {1..90}; do
+  if grep -q 'created VNC server' serial.log; then
+    exec "$base/vm/host/usr/bin/xtigervncviewer" -Shared -RemoteResize=0 -AcceptClipboard=0 -SendClipboard=0 "127.0.0.1::$port"
+  fi
+  if grep -q 'Kernel panic' serial.log; then break; fi
+  sleep 1
+done
+tail -15 serial.log >&2
+exit 1

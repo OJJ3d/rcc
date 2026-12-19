@@ -35,6 +35,7 @@ impl DataModel {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Quals {
+    pub segment: Option<&'static str>,
     pub is_const: bool,
     pub is_volatile: bool,
     pub is_atomic: bool,
@@ -76,11 +77,12 @@ pub struct Type {
     /// but values pass/return like aggregates in SSE/GP registers and do
     /// not decay to pointers.
     pub is_vector: bool,
-    /// Function (or pointer-to-function) type declared noreturn.
+    /// Function attributes propagated through pointers and typedefs.
     pub noreturn: bool,
+    pub returns_twice: bool,
 }
 
-fn t(kind: TypeKind) -> Type { Type { kind, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false } }
+fn t(kind: TypeKind) -> Type { Type { kind, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false } }
 
 impl Type {
     pub fn void() -> Self { t(TypeKind::Void) }
@@ -147,6 +149,7 @@ impl Type {
         let mut c = self.clone();
         c.quals = Quals::default();
         c.noreturn = false;
+        c.returns_twice = false;
         c
     }
     /// Compare types after dropping top-level qualifiers/noreturn and
@@ -180,6 +183,14 @@ impl Type {
             TypeKind::Func { .. } => self.noreturn,
             TypeKind::Pointer(p) => self.noreturn || p.is_noreturn_func(),
             _ => false,
+        }
+    }
+    /// Function, or pointer chain to function, declared returns_twice.
+    pub fn is_returns_twice_func(&self) -> bool {
+        match &self.kind {
+            TypeKind::Func { .. } => self.returns_twice,
+            TypeKind::Pointer(p) => self.returns_twice || p.is_returns_twice_func(),
+            _ => self.returns_twice,
         }
     }
     /// Function-to-pointer / array-to-pointer decay (returns new type).
@@ -835,7 +846,7 @@ pub fn type_of(
                     let common = usual_arith_type(&le, &re, model);
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
                         }
                     }
                     return ld;
@@ -844,7 +855,7 @@ pub fn type_of(
                     let common = if matches!(op, BinOp::Shl | BinOp::Shr) { promote_int(&le, model) } else { usual_arith_type(&le, &rd, model) };
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
                         }
                     }
                     return ld;
@@ -853,7 +864,7 @@ pub fn type_of(
                     let common = usual_arith_type(&ld, &re, model);
                     for (i, s) in structs.structs.iter().enumerate() {
                         if s.is_complex && !s.fields.is_empty() && s.fields[0].ty == common {
-                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                            return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
                         }
                     }
                     return rd;

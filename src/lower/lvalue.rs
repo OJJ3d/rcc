@@ -78,7 +78,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Ident(name) => {
                 if let Some(var) = self.lookup_var(name) {
                     return match var.kind {
-                        VarKind::Local(a) => LValue { addr: a, ty: var.ty, bf: None },
+                        VarKind::Local(a, _) => LValue { addr: a, ty: var.ty, bf: None },
                         VarKind::Capture(idx) => {
                             let ty = var.ty.clone();
                             let a = self.capture_ptr(idx, &ty, span);
@@ -113,7 +113,7 @@ impl<'a> Lowerer<'a> {
                     // trampoline loads the static chain into %r10 and jumps
                     // to the out-of-line nested body.
                     let fty = match &info.sig {
-                        Some(sg) => Type::func(sg.ret.clone(), sg.params.clone(), sg.variadic),
+                        Some(sg) => sg.as_type(),
                         None => Type::func(Type::int(32, true), vec![], true),
                     };
                     let tramp = self.make_nested_trampoline(&info.mangled, &fty, info.chain, span);

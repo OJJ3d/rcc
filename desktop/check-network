@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+ip route
+curl -fsS --max-time 18 -o /tmp/network-test.html -w 'HTTPS status=%{http_code} remote=%{remote_ip} verification=%{ssl_verify_result}\n' https://example.com/
+grep -q 'Example Domain' /tmp/network-test.html
+echo NETWORK_OK

@@ -1220,6 +1220,23 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn asm_constraint(&self, expr: &Expr, constraint: &str) -> String {
+        use crate::target::Arch;
+        if matches!(self.opts.arch, Arch::X86_64 | Arch::I686 | Arch::X86_16) && constraint.contains('r') {
+            if let ExprKind::Ident(name) = &expr.kind {
+                if let Some(VarInfo { kind: VarKind::Local(_, Some(reg)), .. }) = self.lookup_var(name) {
+                    return constraint.replace('r', &format!("{{{}}}", reg.trim_start_matches('%')));
+                }
+            }
+        }
+        if constraint.contains('m') {
+            if let Some(seg) = self.type_of_expr(expr).quals.segment {
+                return format!("{}:{}", constraint, seg);
+            }
+        }
+        constraint.to_owned()
+    }
+
     pub(super) fn eval_asm(&mut self, e: &Expr, span: Span) -> (ValueId, Type) {
         let (volatile_, goto_, template, outputs, inputs, clobbers, labels) = match &e.kind {
             ExprKind::Asm { volatile_, goto_, template, outputs, inputs, clobbers, labels } => {
@@ -1268,7 +1285,7 @@ impl<'a> Lowerer<'a> {
             };
             // Make memory operands explicitly carry 'm' in the IR, matching
             // output constraints and letting backends classify them uniformly.
-            let mut cons = inp.constraint.clone();
+            let mut cons = self.asm_constraint(&inp.expr, &inp.constraint);
             if wants_addr && !cons.contains('m') {
                 cons.push('m');
             }
@@ -1304,7 +1321,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut all_inputs = augmented;
         all_inputs.extend(input_entries);
-        let outs: Vec<AsmOut> = outputs.iter().map(|o| AsmOut { constraint: o.constraint.clone(), name: o.name.clone() }).collect();
+        let outs: Vec<AsmOut> = outputs.iter().map(|o| AsmOut { constraint: self.asm_constraint(&o.expr, &o.constraint), name: o.name.clone() }).collect();
         // asm goto targets: resolve label names to blocks (pre-created at fn entry).
         let targets: Vec<(String, crate::ir::BlockId)> = labels.iter().map(|name| {
             let b = if let Some(&b) = self.labels.get(name) {

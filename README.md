@@ -65,4 +65,48 @@ The [comparison suite](scripts/test_wsl.sh) compiles C programs with rcc and GCC
 
 ## Linux desktop experiment
 
-The [headed-os branch](https://github.com/OJJ3d/rcc/tree/headed-os) contains compiler changes and scripts for booting Linux desktops under QEMU on x86-64, ARM64, and RISC-V. The scripts depend on local kernel trees and guest filesystems that aren't in the repository. See the [desktop guide](https://github.com/OJJ3d/rcc/blob/headed-os/desktop/README.md) for the build and boot workflow.
+The [desktop guide](desktop/README.md) explains how to boot Linux desktops under QEMU on x86-64, ARM64, and RISC-V. The scripts depend on local kernel trees and guest filesystems that aren't in the repository.
+
+## Project statistics
+
+### Merge validation
+
+These results cover the merge of `main` at `207404d` and `headed-os` at `4d308fc` on December 19, 2026. The host was x86-64 Linux under WSL.
+
+| Check | Result |
+| --- | ---: |
+| Rust unit tests | 150/150 |
+| Compiler regression tests | 11/11 |
+| GCC comparison: execution | 48/48 |
+| Compile only | 144/144 |
+| Optimized execution | 144/144 |
+| Preprocessing and assembly | 48/48 |
+| 32-bit execution | 13/13 |
+| Symbol visibility and relocations | 3/3 targets |
+| QEMU desktop boots | 3/3 guests |
+
+The 397 comparison checks reuse C programs across modes. The merged compiler passed the [visibility checks](desktop/check-visibility) for x86-64, AArch64, and RISC-V 64. It also passed the x86-64 register, loop, and GS segment examples.
+
+The [boot tests](desktop/test-boot) used existing kernels and guest images on all three architectures. They checked the clock, HTTPS, VNC, JWM, xterm, and xclock. They did not rebuild the kernels with the merged compiler or test interactive input.
+
+### Development tokens and cost
+
+OpenCode session counters as of December 19, 2026, at 15:05:30 UTC:
+
+| Metric | Compiler | Headed OS | Combined |
+| --- | ---: | ---: | ---: |
+| Sessions including subagents | 65 | 2 | 67 |
+| Uncached input tokens | 87,383,321 | 2,969,111 | 90,352,432 |
+| Cache reads | 7,332,016,172 | 217,587,386 | 7,549,603,558 |
+| Cache writes | 0 | 973,494 | 973,494 |
+| Output tokens | 5,711,448 | 258,045 | 5,969,493 |
+| Reasoning tokens | 9,372,023 | 212,272 | 9,584,295 |
+| **Total tokens including cache traffic** | **7,434,482,964** | **222,000,308** | **7,656,483,272** |
+| Cache reads as a share of input | 98.82% | 98.22% | 98.80% |
+| **Recorded cost in USD** | **$3.89** | **$2.01** | **$5.90** |
+
+The audit counted each development session and its descendants once. It excludes the separate testing audit and release session. Both streams were active at the cutoff, so the figures include work in progress and aren't costs per commit.
+
+The total sums all five token categories. Repeated reads of the same context count each time. The cache percentage divides reads by uncached input plus cache reads and writes.
+
+OpenCode's session counters recorded $5.90, while the retained messages accounted for $5.75. The records don't explain the difference. Some models logged zero cost, and 45 assistant messages lacked token counts. These figures describe reported usage, not a provider invoice.

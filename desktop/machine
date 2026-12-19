@@ -1,0 +1,19 @@
+base=$(cd "$(dirname "$0")/.." && pwd)
+cd "$base/vm-${1:-riscv64}"
+serial=ttyS0
+nic=virtio-net-device
+case ${1:-riscv64} in
+ riscv64) port=15911; qemu=(qemu-system-riscv64 -M virt); kernel=../kernels/rv/arch/riscv/boot/Image;;
+ arm64) port=15912; qemu=(qemu-system-aarch64 -M virt -cpu cortex-a57); serial=ttyAMA0; kernel=../kernels/arm/arch/arm64/boot/Image;;
+ amd64) port=15913; qemu=(../../qemu-root/usr/bin/qemu-system-x86_64 -L ../../qemu-data -cpu max); nic=virtio-net-pci; kernel=../kernels/x86/arch/x86/boot/bzImage;;
+ *) exit 2;;
+esac
+if [ "${RCC_QEMU:-0}" = 1 ]; then
+ qemu_dir="$base/validation/qemu-source/build"
+ qemu_data="$HOME/work/qemu-data"
+ case ${1:-riscv64} in
+  riscv64) qemu=("$qemu_dir/qemu-system-riscv64" -L "$qemu_data" -M virt);;
+  arm64) qemu=("$qemu_dir/qemu-system-aarch64" -L "$qemu_data" -M virt -cpu cortex-a57);;
+  amd64) qemu=("$qemu_dir/qemu-system-x86_64" -L "$qemu_data" -cpu max);;
+ esac
+fi

@@ -190,6 +190,7 @@ fn color_value_homes(
     extra_uses: &HashMap<u32, Vec<ValueId>>,
     param_count: usize,
     entry_idx: usize,
+    returns_twice_calls: &HashSet<u32>,
 ) -> Vec<usize> {
     let n = colorable.len();
     if n == 0 {
@@ -344,6 +345,19 @@ fn color_value_homes(
         for ins in b.instrs.iter().rev() {
             if matches!(ins.kind, InstrKind::Phi { .. }) {
                 continue;
+            }
+            if returns_twice_calls.contains(&ins.id.0) {
+                for i in 0..n {
+                    if live[i >> 6] & (1u64 << (i & 63)) == 0 {
+                        continue;
+                    }
+                    for j in 0..n {
+                        if i != j {
+                            adj[i][j >> 6] |= 1u64 << (j & 63);
+                            adj[j][i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                }
             }
             if let Some(&di) = vid_to_idx.get(&ins.id.0) {
                 bs_clear(&mut live, di);
@@ -586,7 +600,7 @@ struct ModuleCtx<'a> {
 
 impl<'a> ModuleCtx<'a> {
     fn defined_local(&self, name: &str) -> bool {
-        if name.starts_with(".L") {
+        if name.starts_with(".L") || self.ir.hidden_symbols.contains(name) {
             return true;
         }
         for g in &self.ir.globals {
@@ -1563,7 +1577,7 @@ impl<'a> FnGen<'a> {
     }
 
     fn module_defined_local(&self, name: &str) -> bool {
-        if name.starts_with(".L") {
+        if name.starts_with(".L") || self.module.hidden_symbols.contains(name) {
             return true;
         }
         for g in &self.module.globals {
@@ -1820,6 +1834,16 @@ impl<'a> FnGen<'a> {
                 self.homes.insert(id, off);
             }
         }
+        let mut returns_twice_calls = HashSet::new();
+        for b in &blocks {
+            for ins in &b.instrs {
+                if let InstrKind::Call { callee, .. } = &ins.kind {
+                    if self.val_type(*callee).is_returns_twice_func() {
+                        returns_twice_calls.insert(ins.id.0);
+                    }
+                }
+            }
+        }
         let colors = color_value_homes(
             &blocks,
             &colorable,
@@ -1827,6 +1851,7 @@ impl<'a> FnGen<'a> {
             &extra_uses,
             self.params.len(),
             entry_idx,
+            &returns_twice_calls,
         );
         if !colorable.is_empty() {
             let num_colors = colors.iter().copied().max().unwrap_or(0) + 1;

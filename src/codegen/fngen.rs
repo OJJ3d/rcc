@@ -287,21 +287,14 @@ impl<'a> FnGen<'a> {
                                     if hit { old_use_after = true; break; }
                                 }
                                 if old_use_after { continue; }
-                                // Phi copies at the end of the predecessor
-                                // also read the phi's old value. If another
-                                // phi of this block takes the old value on
-                                // this edge, its copy would read the shared
-                                // home after the source overwrote it.
-                                let mut edge_use = false;
-                                for pins in &b.instrs {
-                                    if let InstrKind::Phi { incoming } = &pins.kind {
-                                        for (ev, ep) in incoming {
-                                            if ep.0 == pred.0 && pins.id.0 != ev.0 && cast_root(ev.0) == ins.id.0 {
-                                                edge_use = true;
-                                            }
-                                        }
-                                    }
-                                }
+                                // Other phis read their incoming values on the edge,
+                                // after every instruction in the predecessor.
+                                let edge_use = b.instrs.iter().any(|other| match &other.kind {
+                                    InstrKind::Phi { incoming } => incoming.iter().any(|(v, from)| {
+                                        from == pred && cast_root(v.0) == ins.id.0
+                                    }),
+                                    _ => false,
+                                });
                                 if edge_use { continue; }
                             }
                             phi_alias.insert(ins.id.0, val.0);
@@ -332,6 +325,9 @@ impl<'a> FnGen<'a> {
         let mut def_block_of: HashMap<u32, usize> = HashMap::new();
         let mut entry_defs: HashSet<u32> = HashSet::new();
         let is_color_candidate = |vid: u32, ty: &Type| -> bool {
+            // The 16-bit register cache tracks values by home address. Keep distinct
+            // homes until it has eliminated spills; compact_frame packs them afterward.
+            if ctx.target.arch == Arch::X86_16 { return false; }
             if locked.contains(&vid) || ty.is_void() || is_aggregate(ty) || ty.is_vector {
                 return false;
             }
@@ -385,6 +381,16 @@ impl<'a> FnGen<'a> {
             };
             term_extra_uses.insert(bid, vs);
         }
+        let mut returns_twice_calls = HashSet::new();
+        for b in &func.blocks {
+            for ins in &b.instrs {
+                if let InstrKind::Call { callee, .. } = &ins.kind {
+                    if g.val_ty_of(*callee).is_returns_twice_func() {
+                        returns_twice_calls.insert(ins.id.0);
+                    }
+                }
+            }
+        }
         let colors = super::color::color_value_homes(
             &func.blocks,
             &colorable,
@@ -392,6 +398,7 @@ impl<'a> FnGen<'a> {
             &entry_defs,
             entry_idx,
             &term_extra_uses,
+            &returns_twice_calls,
         );
         let colorable_set: HashSet<u32> = colorable.iter().copied().collect();
         let is_colorable = |vid: u32| -> bool { colorable_set.contains(&vid) };

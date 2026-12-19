@@ -148,6 +148,21 @@ fn mark_decl_noreturn(ty: &mut Type, attrs: &[Attr]) {
     }
 }
 
+fn mark_decl_returns_twice(ty: &mut Type, attrs: &[Attr], name: Option<&str>) {
+    fn reaches_func(ty: &Type) -> bool {
+        match &ty.kind {
+            TypeKind::Func { .. } => true,
+            TypeKind::Pointer(p) => reaches_func(p),
+            _ => false,
+        }
+    }
+    let attributed = attrs.iter().any(|a| a.name == "returns_twice");
+    let builtin = matches!(name, Some("setjmp" | "_setjmp" | "sigsetjmp" | "__sigsetjmp"));
+    if (attributed || builtin) && reaches_func(ty) {
+        ty.returns_twice = true;
+    }
+}
+
 /// C11/C23 `_FloatN` / `_FloatNx` extended float types (glibc headers use
 /// them under `_GNU_SOURCE`). Mapped onto the float widths we can emit:
 /// Nx variants take the next wider supported format, 128 maps to the
@@ -327,7 +342,7 @@ impl<'a> Parser<'a> {
             || self.is_typedef(s)
     }
     fn is_qual_ident(s: &str) -> bool {
-        matches!(s, "const"|"__const__"|"__const"|"volatile"|"__volatile__"|"__volatile"|
+        matches!(s, "__seg_gs"|"__seg_fs"|"const"|"__const__"|"__const"|"volatile"|"__volatile__"|"__volatile"|
             "restrict"|"__restrict__"|"__restrict")
     }
     fn is_storage_ident(s: &str) -> bool {
@@ -586,12 +601,12 @@ impl<'a> Parser<'a> {
         // void *__vr_top; int __gr_offs; int __vr_offs; } (32 bytes, align 8).
         if self.opts.arch == crate::target::Arch::Aarch64 {
             if let Some(id) = self.va_list {
-                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             }
             if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list") {
                 self.before_mutation();
                 self.va_list = Some(id);
-                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             }
             let members: Vec<(Option<String>, Type, Option<u32>)> = vec![
                 (Some("__stack".to_string()), Type::ptr(Type::void()), None),
@@ -607,15 +622,15 @@ impl<'a> Parser<'a> {
                 scope.tags.insert((TagKind::Struct, "__va_list".to_string()), id);
             }
             self.complete_struct(id, Some("__va_list".to_string()), members, false, false, false);
-            return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+            return Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
         }
         if let Some(id) = self.va_list {
-            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
+            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false }, ArrayLen::Const(1));
         }
         if let Some(id) = self.lookup_tag(TagKind::Struct, "__va_list_tag") {
             self.before_mutation();
             self.va_list = Some(id);
-            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1));
+            return Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false }, ArrayLen::Const(1));
         }
         let members: Vec<(Option<String>, Type, Option<u32>)> = vec![
             (Some("gp_offset".to_string()), Type::int(32, false), None),
@@ -628,7 +643,7 @@ impl<'a> Parser<'a> {
         self.va_list = Some(id);
         if let Some(scope) = self.scopes.first_mut() { scope.tags.insert((TagKind::Struct, "__va_list_tag".to_string()), id); }
         self.complete_struct(id, Some("__va_list_tag".to_string()), members, false, false, false);
-        Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, ArrayLen::Const(1))
+        Type::array(Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false }, ArrayLen::Const(1))
     }
 
     // ---------- type specifiers ----------
@@ -651,6 +666,7 @@ impl<'a> Parser<'a> {
         Ok(self.expr_type(&e))
     }
     fn merge_quals(dst: &mut Quals, src: Quals) {
+        dst.segment = src.segment.or(dst.segment);
         dst.is_const |= src.is_const; dst.is_volatile |= src.is_volatile;
         dst.is_atomic |= src.is_atomic; dst.is_restrict |= src.is_restrict;
     }
@@ -687,7 +703,7 @@ impl<'a> Parser<'a> {
                     "signed" | "__signed__" | "__signed" | "unsigned" | "short" | "int" | "long" | "char" | "float" | "double" | "void"
                     | "__auto_type"
                     | "__attribute__" | "__attribute" | "const" | "__const__" | "__const"
-                    | "volatile" | "__volatile__" | "__volatile" | "restrict" | "__restrict__" | "__restrict"
+                    | "__seg_gs" | "__seg_fs" | "volatile" | "__volatile__" | "__volatile" | "restrict" | "__restrict__" | "__restrict"
                     | "_Atomic" | "inline" | "__inline__" | "__inline" | "__forceinline"
                     | "_Noreturn" | "noreturn" | "__noreturn__" | "typedef" | "extern" | "static"
                     | "auto" | "register" | "_Thread_local" | "__thread" | "thread_local"
@@ -757,6 +773,10 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 "const" | "__const__" | "__const" => { ds.quals.is_const = true; self.bump(); continue; }
+                "__seg_gs" | "__seg_fs" => {
+                    ds.quals.segment = Some(if name == "__seg_gs" { "gs" } else { "fs" });
+                    self.bump(); continue;
+                }
                 "volatile" | "__volatile__" | "__volatile" => { ds.quals.is_volatile = true; self.bump(); continue; }
                 "restrict" | "__restrict__" | "__restrict" => { ds.quals.is_restrict = true; self.bump(); continue; }
                 "_Atomic" => {
@@ -992,7 +1012,7 @@ impl<'a> Parser<'a> {
             });
             let align_override = self.align_from_attrs(&trailing).or_else(|| self.align_from_attrs(&attrs));
             self.complete_struct(id, name.clone(), members, packed, is_union, sso_reversed);
-            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             if let Some(a) = align_override { ty.align_override = Some(a); }
             Ok((ty, Vec::new()))
         } else {
@@ -1000,7 +1020,7 @@ impl<'a> Parser<'a> {
                 Some(n) => self.tag_ref(kind, n),
                 None => self.create_struct_placeholder(None, is_union),
             };
-            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+            let mut ty = Type { kind: if is_union { TypeKind::Union(id) } else { TypeKind::Struct(id) }, quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             if let Some(a) = self.align_from_attrs(&lead) { ty.align_override = Some(a); }
             Ok((ty, post))
         }
@@ -1140,7 +1160,7 @@ impl<'a> Parser<'a> {
                 info.constants = constants;
                 info.underlying = underlying;
             }
-            let mut ty = Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+            let mut ty = Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             if let Some(a) = self.align_from_attrs(&all_attrs) { ty.align_override = Some(a); }
             Ok((ty, Vec::new()))
         } else {
@@ -1148,7 +1168,7 @@ impl<'a> Parser<'a> {
                 Some(n) => self.tag_ref(TagKind::Enum, n),
                 None => self.create_enum_placeholder(None),
             };
-            Ok((Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }, post))
+            Ok((Type { kind: TypeKind::Enum(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false }, post))
         }
     }
     fn packed_enum_underlying(constants: &[(String, i128)], model: &DataModel) -> Type {
@@ -1214,6 +1234,8 @@ impl<'a> Parser<'a> {
                 "const" | "__const__" | "__const" => q.is_const = true,
                 "volatile" | "__volatile__" | "__volatile" => q.is_volatile = true,
                 "restrict" | "__restrict__" | "__restrict" => q.is_restrict = true,
+                "__seg_gs" => q.segment = Some("gs"),
+                "__seg_fs" => q.segment = Some("fs"),
                 "_Atomic" => q.is_atomic = true,
                 _ => break,
             }
@@ -1365,6 +1387,7 @@ impl<'a> Parser<'a> {
                 let mut all_attrs = ds.attrs.clone();
                 all_attrs.extend(declared.attrs.iter().cloned());
                 mark_decl_noreturn(&mut ty, &all_attrs);
+                mark_decl_returns_twice(&mut ty, &all_attrs, None);
                 params.push(ty);
                 names.push(declared.name.unwrap_or_default());
             }
@@ -1445,7 +1468,7 @@ impl<'a> Parser<'a> {
         // Intern synthetic _Complex types by element type.
         for (i, s) in self.structs.structs.iter().enumerate() {
             if s.is_complex && s.fields.len() == 2 && s.fields[0].ty == elem {
-                return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false };
+                return Type { kind: TypeKind::Struct(i as u32), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
             }
         }
         let id = self.create_struct_placeholder(None, false);
@@ -1457,7 +1480,7 @@ impl<'a> Parser<'a> {
         if let Some(info) = self.structs.structs.get_mut(id as usize) {
             info.is_complex = true;
         }
-        Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false }
+        Type { kind: TypeKind::Struct(id), quals: Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false }
     }
 
     fn build_type(&mut self, ds: &DeclSpec, declared: &Declared) -> Type {
@@ -1490,6 +1513,7 @@ impl<'a> Parser<'a> {
             let mut all_attrs = ds.attrs.clone();
             all_attrs.extend(declared.attrs.iter().cloned());
             mark_decl_noreturn(&mut ty, &all_attrs);
+            mark_decl_returns_twice(&mut ty, &all_attrs, None);
             if declared.wraps.is_empty() {
                 ty = self.apply_mode_attr(ty, &declared.attrs, &ds.attrs);
                 ty = self.apply_vector_attr(ty, &declared.attrs, &ds.attrs);
@@ -1497,6 +1521,7 @@ impl<'a> Parser<'a> {
             if let Some(a) = self.align_from_attrs(&declared.attrs).or(ds.align_override) { ty.align_override = Some(a); }
         } else {
             mark_decl_noreturn(&mut ty, &ds.attrs);
+            mark_decl_returns_twice(&mut ty, &ds.attrs, None);
             ty = self.apply_mode_attr(ty, &[], &ds.attrs);
             ty = self.apply_vector_attr(ty, &[], &ds.attrs);
             if let Some(a) = ds.align_override {
@@ -1879,6 +1904,7 @@ impl<'a> Parser<'a> {
             let asm_name = extra.1.clone().or(more_asm);
             let mut ty = self.build_type(ds, &cur);
             mark_decl_noreturn(&mut ty, &attrs);
+            mark_decl_returns_twice(&mut ty, &attrs, cur.name.as_deref());
             if ty.align_override.is_none() {
                 if let Some(a) = self.align_from_attrs(&attrs) { ty.align_override = Some(a); }
             }
@@ -2055,6 +2081,7 @@ impl<'a> Parser<'a> {
                 attrs.extend(first.attrs.iter().cloned());
                 attrs.extend(trailing_attrs.iter().cloned());
                 mark_decl_noreturn(&mut ty, &attrs);
+                mark_decl_returns_twice(&mut ty, &attrs, Some(fname.as_str()));
                 return Ok(vec![Stmt { kind: StmtKind::NestedFunc(Box::new(FuncDef {
                     name: fname, ty, param_names: synth_names, body: Some(body),
                     storage: ds.storage.unwrap_or(Storage::Extern),
@@ -2379,6 +2406,7 @@ impl<'a> Parser<'a> {
                     // __alignof__(func) sees it (align-3.c).
                     let mut ty = ty;
                     mark_decl_noreturn(&mut ty, &attrs);
+                    mark_decl_returns_twice(&mut ty, &attrs, first.name.as_deref());
                     if ty.align_override.is_none() {
                         // also check the already-registered scoped type
                         let fname0 = first.name.clone().unwrap_or_default();
@@ -2890,7 +2918,7 @@ impl<'a> Parser<'a> {
                         let raw = last.unwrap_or_default();
                         let key = raw.trim_matches('_');
                         let known: &[&str] = if is_attr {
-                            &["cleanup","unused","used","deprecated","weak","alias","section","noreturn","always_inline","noinline","pure","const","malloc","visibility","packed","aligned","transparent_union","format","access","error","warning","fallthrough","likely","unlikely","warn_unused_result","nonnull","returns_nonnull","sentinel","constructor","destructor","cold","hot","flatten","vector_size"]
+                            &["cleanup","unused","used","deprecated","weak","alias","section","noreturn","returns_twice","always_inline","noinline","pure","const","malloc","visibility","packed","aligned","transparent_union","format","access","error","warning","fallthrough","likely","unlikely","warn_unused_result","nonnull","returns_nonnull","sentinel","constructor","destructor","cold","hot","flatten","vector_size"]
                         } else {
                             &["expect","constant_p","choose_expr","memcpy","memset","strlen","fabs","alloca","va_start","unreachable","trap","abs","labs","llabs","isinf_sign","fpclassify","isfinite","isinf","isnan","classify_type","object_size","offsetof","printf","malloc","free","atomic_load_n"]
                         };

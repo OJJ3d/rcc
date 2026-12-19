@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+for arch in riscv64 x86_64 aarch64; do
+  obj=vm/$arch-visibility.o
+
+  target/release/rcc --target=$arch-linux-gnu -fPIC -O2 -c desktop/visibility.c -o "$obj"
+  if readelf -Ws "$obj" | grep unused_data; then exit 1; fi
+  readelf -Wr "$obj" >"$obj.reloc"
+  if grep 'GOT.*hidden_data' "$obj.reloc"; then echo 'hidden data incorrectly uses GOT'; exit 1; fi
+  grep -E '(PCREL_HI20|X86_64_PC32|ADR_PREL_PG_HI21).*hidden_data' "$obj.reloc"
+  if [ "$arch" != aarch64 ]; then grep 'GOT.*public_data' "$obj.reloc"; fi
+  readelf -Ws "$obj" | grep 'HIDDEN.*hidden_data'
+  readelf -Ws "$obj" | grep 'DEFAULT.*public_data'
+done

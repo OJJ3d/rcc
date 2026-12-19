@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/../vm-amd64"
+../../qemu-root/usr/bin/qemu-system-x86_64 -L ../../qemu-data -cpu max -m 768 -kernel ../kernels/x86/arch/x86/boot/bzImage -initrd net.cpio -append 'console=ttyS0 rdinit=/start panic=-1' -display none -serial file:probe.log -monitor none -no-reboot -netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0 -S -gdb tcp:127.0.0.1:14322 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || :' EXIT
+sleep .3
+timeout 25 gdb -nx -batch ../kernels/x86/vmlinux -x trace.gdb >trace.log 2>&1 || tail -8 trace.log
+tail -22 trace.log
+tail -6 probe.log

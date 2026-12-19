@@ -657,12 +657,10 @@ impl<'a> FnGen<'a> {
         }
         for (bi, b) in blocks.iter().enumerate() {
             for ins in &b.instrs {
-                ids.push((ins.id.0, ins.ty.clone()));
-                if matches!(ins.kind, InstrKind::Alloca { count: None }) {
-                    // Static allocas are materialized by the prologue.
-                    def_block_of.insert(ins.id.0, entry_idx);
-                    entry_defs.insert(ins.id.0);
-                } else {
+                // A fixed local's address is always x29 + offset. Keeping an
+                // extra pointer live from entry inflates deep kernel stacks.
+                if !matches!(ins.kind, InstrKind::Alloca { count: None }) {
+                    ids.push((ins.id.0, ins.ty.clone()));
                     def_block_of.insert(ins.id.0, bi);
                 }
             }
@@ -682,6 +680,16 @@ impl<'a> FnGen<'a> {
                 noncolorable.push((*id, sz, al));
             }
         }
+        let mut returns_twice_calls = HashSet::new();
+        for b in blocks {
+            for ins in &b.instrs {
+                if let InstrKind::Call { callee, .. } = &ins.kind {
+                    if self.val_ty(*callee).is_returns_twice_func() {
+                        returns_twice_calls.insert(ins.id.0);
+                    }
+                }
+            }
+        }
         let colors = color_value_homes(
             blocks,
             &colorable,
@@ -689,6 +697,7 @@ impl<'a> FnGen<'a> {
             &extra_uses,
             &entry_defs,
             entry_idx,
+            &returns_twice_calls,
         );
         if !colorable.is_empty() {
             let num_colors = colors.iter().copied().max().unwrap_or(0) + 1;
@@ -793,6 +802,9 @@ impl<'a> FnGen<'a> {
     }
 
     fn disp_of(&self, id: ValueId) -> Result<i64, String> {
+        if let Some(&d) = self.alloca_disp.get(&id.0) {
+            return Ok(d);
+        }
         self.value_disp
             .get(&id.0)
             .copied()
@@ -896,6 +908,10 @@ impl<'a> FnGen<'a> {
     }
 
     fn load_raw_x(&mut self, id: ValueId, reg: &str) -> Result<(), String> {
+        if let Some(&offset) = self.alloca_disp.get(&id.0) {
+            self.emit_slot_addr(reg, offset);
+            return Ok(());
+        }
         let disp = self.disp_of(id)?;
         self.load_raw_at(disp, 0, reg)
     }
@@ -1106,14 +1122,13 @@ impl<'a> FnGen<'a> {
     fn copy_slot_to_slot(&mut self, src: ValueId, dst: ValueId) -> Result<(), String> {
         let sty = self.val_ty(src);
         let sl = slot_size_for(&sty, self.ctx.model, self.ctx.structs);
-        let sdisp = self.disp_of(src)?;
-        let ddisp = self.disp_of(dst)?;
         if sl == 8 {
             self.load_raw_x(src, "x9")?;
             self.store_raw_x(dst, "x9")?;
-            let _ = ddisp;
             return Ok(());
         }
+        let sdisp = self.disp_of(src)?;
+        let ddisp = self.disp_of(dst)?;
         self.emit_slot_addr("x10", sdisp);
         self.emit_slot_addr("x9", ddisp);
         self.emit_memcpy_const("x9", "x10", sl);
@@ -1209,25 +1224,6 @@ impl<'a> FnGen<'a> {
         }
         // Copy named params from ABI locations into their slots.
         self.emit_param_moves()?;
-        // Initialize static-alloca pointer slots up front so a goto that skips
-        // the declaration's Alloca instruction still finds a valid address.
-        {
-            let func = self.func;
-            let mut items: Vec<(u32, i64)> = Vec::new();
-            for b in &func.blocks {
-                for ins in &b.instrs {
-                    if let InstrKind::Alloca { count: None } = &ins.kind {
-                        if let Some(&ad) = self.alloca_disp.get(&ins.id.0) {
-                            items.push((ins.id.0, ad));
-                        }
-                    }
-                }
-            }
-            for (id, ad) in items {
-                self.emit_slot_addr("x9", ad);
-                self.store_raw_x(ValueId(id), "x9")?;
-            }
-        }
 
         // Blocks.
         let func = self.func;
@@ -1453,12 +1449,11 @@ impl<'a> FnGen<'a> {
         }
         // Stage all sources first for parallel-copy correctness.
         for (_phi, src, stage_disp, len) in &entries {
-            let sdisp = self.disp_of(*src)?;
             if *len == 8 {
-                self.load_raw_at(sdisp, 0, "x9")?;
+                self.load_raw_x(*src, "x9")?;
                 self.store_raw_at(*stage_disp, 0, "x9")?;
             } else {
-                self.emit_slot_addr("x10", sdisp);
+                self.emit_slot_addr("x10", self.disp_of(*src)?);
                 self.emit_slot_addr("x9", *stage_disp);
                 self.emit_memcpy_const("x9", "x10", *len);
             }
@@ -2278,22 +2273,21 @@ impl<'a> FnGen<'a> {
                     let ssz = slot_size_for(&sty, self.ctx.model, self.ctx.structs) as u64;
                     let dsz = slot_size_for(&dty, self.ctx.model, self.ctx.structs) as u64;
                     let n = ssz.min(dsz);
-                    let sdisp = self.disp_of(a)?;
                     let ddisp = self.disp_of(id)?;
                     if n == 8 {
-                        self.load_raw_at(sdisp, 0, "x9")?;
+                        self.load_raw_x(a, "x9")?;
                         self.store_raw_at(ddisp, 0, "x9")?;
                         if dsz > 8 && ssz <= 8 && is_wide_int(&dty, self.ctx.structs) {
                             self.line("movz x10, #0");
                             self.store_raw_at(ddisp, 8, "x10")?;
                         }
                     } else if n == 16 {
-                        self.load_raw_at(sdisp, 0, "x9")?;
-                        self.load_raw_at(sdisp, 8, "x10")?;
+                        self.load_raw_x(a, "x9")?;
+                        self.load_raw_at(self.disp_of(a)?, 8, "x10")?;
                         self.store_raw_at(ddisp, 0, "x9")?;
                         self.store_raw_at(ddisp, 8, "x10")?;
                     } else {
-                        self.emit_slot_addr("x10", sdisp);
+                        self.emit_slot_addr("x10", self.disp_of(a)?);
                         self.emit_slot_addr("x9", ddisp);
                         self.emit_memcpy_const("x9", "x10", n);
                     }
@@ -2710,6 +2704,10 @@ impl<'a> FnGen<'a> {
     // -- inline asm --------------------------------------------------------
 
     fn load_slot_to_reg_self(&mut self, id: ValueId, reg: &str) -> Result<(), String> {
+        if let Some(&offset) = self.alloca_disp.get(&id.0) {
+            self.emit_slot_addr(reg, offset);
+            return Ok(());
+        }
         let disp = self.disp_of(id)?;
         let off = -disp;
         if disp < 0 && off > 0 && off <= 256 && off % 8 == 0 {
@@ -3902,6 +3900,7 @@ fn color_value_homes(
     extra_uses: &HashMap<u32, Vec<ValueId>>,
     entry_defs: &HashSet<u32>,
     entry_idx: usize,
+    returns_twice_calls: &HashSet<u32>,
 ) -> Vec<usize> {
     let n = colorable.len();
     if n == 0 {
@@ -4061,6 +4060,22 @@ fn color_value_homes(
                 || matches!(ins.kind, InstrKind::Alloca { count: None })
             {
                 continue;
+            }
+            if returns_twice_calls.contains(&ins.id.0) {
+                // A later longjmp can resume after this call even after the
+                // first-return path has run. Keep each live home distinct
+                // from every value that path may write before returning again.
+                for i in 0..n {
+                    if live[i >> 6] & (1u64 << (i & 63)) == 0 {
+                        continue;
+                    }
+                    for j in 0..n {
+                        if i != j {
+                            adj[i][j >> 6] |= 1u64 << (j & 63);
+                            adj[j][i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                }
             }
             let mut ops: Vec<ValueId> = Vec::new();
             push_instr_operands(&ins.kind, &mut ops);

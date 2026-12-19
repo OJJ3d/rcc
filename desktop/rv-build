@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ln -sf rcc target/release/riscv64-linux-gnu-rcc
+export RCC_REAL=$PWD/target/release/riscv64-linux-gnu-rcc RCC_CACHE=off
+cd kernels/rv
+v=arch/riscv/kernel/vdso
+cat >headed.mk <<'MK'
+headed: export LDFLAGS_vmlinux := $(LDFLAGS_vmlinux)
+headed:
+	$(MAKE) -f scripts/Makefile.build obj=arch/riscv/kernel/vdso arch/riscv/kernel/vdso/vdso.o include/generated/vdso-offsets.h
+	$(MAKE) -f scripts/Makefile.build obj=arch/riscv/kernel arch/riscv/kernel/vdso.o arch/riscv/kernel/signal.o arch/riscv/kernel/compat_signal.o arch/riscv/kernel/alternative.o
+	$(LD) $(KBUILD_LDFLAGS) -r -o vmlinux.o --whole-archive vmlinux.a --no-whole-archive --start-group $(KBUILD_VMLINUX_LIBS) --end-group
+	$(MAKE) -f scripts/Makefile.vmlinux
+	$(MAKE) -f scripts/Makefile.build obj=arch/riscv/boot arch/riscv/boot/Image
+MK
+rm -f $v/{vgettimeofday,hwprobe,vdso}.o arch/riscv/kernel/{vdso,signal,compat_signal,alternative}.o
+make -j4 --no-print-directory -f Makefile -f headed.mk ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- CC=$HOME/work/ccwrap.py HOSTCC=gcc headed
+readelf -r $v/vdso.so

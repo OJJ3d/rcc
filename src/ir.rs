@@ -180,10 +180,35 @@ pub struct IrModule {
     /// declarations) referenced in this module. Codegen uses this to pick
     /// the TLS address sequence instead of an ordinary symbol reference.
     pub tls_globals: Vec<String>,
+    pub hidden_symbols: std::collections::BTreeSet<String>,
 }
 
 impl IrModule {
     pub fn new() -> Self { Self::default() }
+
+    // A .hidden directive by itself creates an undefined linker symbol.
+    pub fn emit_used_visibility(&mut self) {
+        if self.hidden_symbols.is_empty() { return; }
+        fn references(c: &IrConst, name: &str) -> bool {
+            match c {
+                IrConst::Global(n, _) => n == name,
+                IrConst::Array(v) | IrConst::Struct(v) => v.iter().any(|c| references(c, name)),
+                _ => false,
+            }
+        }
+        for name in &self.hidden_symbols {
+            let used = self.globals.iter().any(|g| {
+                g.name == *name || g.alias.as_ref() == Some(name)
+                    || g.init.as_ref().is_some_and(|c| references(c, name))
+            }) || self.functions.iter().any(|f| {
+                f.name == *name || f.alias.as_ref() == Some(name)
+                    || f.blocks.iter().flat_map(|b| &b.instrs).any(|ins| {
+                        matches!(&ins.kind, InstrKind::ConstGlobal(n, _) if n == name)
+                    })
+            });
+            if used { self.top_asm.push(format!(".hidden {}", name)); }
+        }
+    }
 }
 
 /// Builder used by lowering. Params occupy ValueIds 0..params.len()-1.

@@ -5,7 +5,7 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn lower_function(&mut self, fd: &FuncDef, nested_ctx: Option<(String, Vec<(String, Type)>)>) -> Result<IrFunction, String> {
         // (reachability helper is the free fn block_reachable below)
-        let sig = sig_of(&fd.ty).unwrap_or(FuncSig { ret: Type::void(), params: Vec::new(), variadic: false });
+        let sig = sig_of(&fd.ty).unwrap_or(FuncSig { ret: Type::void(), params: Vec::new(), variadic: false, returns_twice: false });
         let ret_ty = sig.ret.clone();
         let param_count = sig.params.len();
         self.builder = Some(crate::ir::IrBuilder::new(param_count));
@@ -93,7 +93,7 @@ impl<'a> Lowerer<'a> {
                 self.emit(InstrKind::Store { ptr: addr, val: cv }, pty.clone(), span);
             }
             if !pname.is_empty() {
-                self.scopes[0].insert(pname, VarInfo { ty: pty, kind: VarKind::Local(addr) });
+                self.scopes[0].insert(pname, VarInfo { ty: pty, kind: VarKind::Local(addr, None) });
             }
         }
         // VLA parameter size expressions are evaluated at entry, in order
@@ -555,7 +555,7 @@ impl<'a> Lowerer<'a> {
         }
         let addr = self.emit(InstrKind::Alloca { count: count_val }, Type::ptr(alloca_ty), span);
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(decl.name.clone(), VarInfo { ty: eff_ty.clone(), kind: VarKind::Local(addr) });
+            scope.insert(decl.name.clone(), VarInfo { ty: eff_ty.clone(), kind: VarKind::Local(addr, decl.asm_name.clone()) });
         }
         if let Some(init) = decl.init.clone() {
             self.init_store(addr, &eff_ty, &init, span);

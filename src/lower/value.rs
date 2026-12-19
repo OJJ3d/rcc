@@ -199,11 +199,30 @@ impl<'a> Lowerer<'a> {
         if ty.is_func() {
             return (addr, Type::ptr(ty.clone()));
         }
+        if let Some(seg) = ty.quals.segment {
+            let plain = ty.unqualified();
+            let tmp = self.alloca_temp(&plain, span);
+            self.emit(InstrKind::InlineAsm {
+                template: format!("mov %%{}:(%1), %0", seg),
+                outputs: vec![AsmOut { constraint: "=r".into(), name: None }],
+                inputs: vec![("=rm".into(), None, tmp), ("r".into(), None, addr)],
+                clobbers: vec!["memory".into()], volatile_: true, targets: vec![],
+            }, Type::void(), span);
+            return self.load_val(tmp, &plain, span);
+        }
         let v = self.emit(InstrKind::Load { ptr: addr }, ty.clone(), span);
         (v, ty.clone())
     }
 
     pub(super) fn store_val(&mut self, addr: ValueId, val: ValueId, ty: &Type, span: Span) {
+        if let Some(seg) = ty.quals.segment {
+            self.emit(InstrKind::InlineAsm {
+                template: format!("mov %0, %%{}:(%1)", seg), outputs: vec![],
+                inputs: vec![("r".into(), None, val), ("r".into(), None, addr)],
+                clobbers: vec!["memory".into()], volatile_: true, targets: vec![],
+            }, Type::void(), span);
+            return;
+        }
         self.emit(InstrKind::Store { ptr: addr, val }, ty.clone(), span);
     }
 

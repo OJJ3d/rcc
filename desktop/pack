@@ -1,0 +1,33 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+base=$PWD
+case "$1" in
+ riscv64) triple=riscv64-linux-gnu; loader=ld-linux-riscv64-lp64d.so.1;;
+ arm64) triple=aarch64-linux-gnu; loader=ld-linux-aarch64.so.1;;
+ amd64) triple=x86_64-linux-gnu; loader=ld-linux-x86-64.so.2;;
+ *) exit 2;;
+esac
+cd "vm-$1/root"
+mkdir -p bin lib dev proc sys tmp run root var/{tmp,log,cache/fontconfig,lib/xkb} etc usr/share/terminfo/x
+ln -sfn ../usr/bin/busybox bin/busybox
+ln -sfn busybox bin/sh
+ln -sfn "../usr/lib/$triple" "lib/$triple"
+if [ "$1" = amd64 ]; then ln -sfn usr/lib64 lib64; else ln -sfn "../usr/lib/$loader" "lib/$loader"; fi
+for entry in "busybox-static:usr/bin/busybox" "libc6:usr/lib/$triple/$loader"; do
+ file=${entry#*:}
+ dpkg-deb --fsys-tarfile ../packages/"${entry%:*}"_*.deb | tar -xOf - "./$file" | cmp - "$file"
+done
+printf 'root:x:0:0:root:/root:/bin/sh\n' >etc/passwd
+printf 'root:x:0:\ntty:x:5:\n' >etc/group
+printf '127.0.0.1 localhost rcc\n' >etc/hosts
+cp /usr/share/terminfo/x/xterm* usr/share/terminfo/x/
+cp etc/X11/fonts/misc/xfonts-base.alias usr/share/fonts/X11/misc/fonts.alias
+"$base/vm/host/usr/bin/mkfontscale" -b -s usr/share/fonts/X11/misc
+install -m755 "$base/desktop/start" start
+install -m755 "$base/desktop/check-network" bin/check-network
+mkdir -p etc/ssl/certs
+cp /etc/ssl/certs/ca-certificates.crt etc/ssl/certs/
+printf "nameserver 10.0.2.3\n" >etc/resolv.conf
+cp "$base/desktop/jwmrc" root/.jwmrc
+find . -path ./usr/share/doc -prune -o -path ./usr/share/locale -prune -o -path ./usr/share/man -prune -o -print0 | "$base/vm/host/usr/bin/cpio" --null -o -H newc --owner=0:0 >../desktop.cpio

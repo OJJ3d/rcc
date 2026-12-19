@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+source "$(dirname "$0")/machine"
+sha256sum -c verified.sha256
+exec "${qemu[@]}" -m 1536 -smp 1 -kernel "$kernel" -initrd desktop.cpio -append "console=$serial rdinit=/start panic=-1" -display none -serial file:serial.log -pidfile guest.pid -daemonize -monitor none -no-reboot -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:5901 -device "$nic,netdev=n0"

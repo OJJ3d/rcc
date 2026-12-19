@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+source "$(dirname "$0")/machine"
+a=$1; mode=$2; cpus=$3; phase=${4:-quick}
+work=$base/validation
+case $mode:$cpus:$phase in ram:[12]:quick|ram:[12]:soak|disk:[12]:quick|disk:[12]:readback|disk:[12]:soak) ;; *) exit 2;; esac
+exec 9>"$work/$a.lock"
+flock -n 9
+out=$work/$a-$mode-$cpus-$phase
+init=$work/$a-init
+mkdir -p "$init"/{tools,dev,sys,proc,mnt,tmp}
+install -m755 root/usr/bin/busybox "$init/tools/busybox"
+install -m755 "$base/desktop/validate-init" "$init/validate-init"
+cp "$base/desktop/exercise" "$init/tools/"
+apt=$PWD/apt-local
+if [ "$a" = riscv64 ];then apt=$base/vm/apt-rv; fi
+bash "$apt" --print-uris download hello >"$init/tools/package"
+bash "$apt" --print-uris download bash >"$init/tools/large"
+extra=(); args="console=$serial earlycon rdinit=/validate-init panic=-1 $phase"
+if [ "$cpus" -gt 1 ]; then args+=" dualcheck"; fi
+if [ "$mode" = disk ]; then
+  case $a in amd64) kernel=$work/x86/arch/x86/boot/bzImage;; arm64) kernel=$work/arm/arch/arm64/boot/Image;; esac
+  disk=$work/$a.ext4
+  if [ ! -e "$disk" ]; then
+    [ "$phase" != readback ]
+    "$base/desktop/validation-disk" "$a"
+  fi
+  extra=(-drive "file=$disk,if=none,id=d0,format=raw" -device "${nic/net/blk},drive=d0")
+  args+=" diskcheck"
+fi
+{
+  if [ "$mode" = ram ]; then (cd "$work/$a-base" && find . -print0 | "$base/vm/host/usr/bin/cpio" --null -o -H newc --owner=0:0); fi
+  (cd "$init" && find . -path ./bin -prune -o -print0 | "$base/vm/host/usr/bin/cpio" --null -o -H newc --owner=0:0)
+} >"$out.cpio"
+topology=$cpus
+# This non-ACPI kernel enumerates the processors listed in the BIOS MP table.
+if [ "$a" = amd64 ]; then topology="$cpus,sockets=$cpus,cores=1,threads=1"; fi
+status=0
+limit=100; if [ "$phase" = soak ]; then limit=480; fi
+timeout "$limit" "${qemu[@]}" -m 1024 -smp "$topology" -kernel "$kernel" -initrd "$out.cpio" -append "$args" -display none -serial stdio -monitor none -no-reboot -netdev user,id=n0 -device "$nic,netdev=n0" "${extra[@]}" </dev/null >"$out.log" 2>&1 || status=$?
+grep -E "^([[:alnum:]]+_OK|ROUND=|ONLINE=|VALIDATION_EXIT=|FAILED_LINE=|Ubuntu |Hello,|E:|W:|MOUNT_FAILED)" "$out.log" |tail -14 || :
+if ! grep -q "^VALIDATION_EXIT=0" "$out.log"; then tail -12 "$out.log" |cut -c1-180; fi
+test "$status" = 0
+grep -q '^VALIDATION_EXIT=0' "$out.log"
+if [ "$phase" = readback ]; then grep -q "^PERSISTENCE_OK" "$out.log"; else
+  for mark in LARGE_OK CORRUPTION_REJECTED TRANSFER_OK PACKAGE_OK WORKERS_OK; do grep -q "^$mark" "$out.log"; done
+fi
+if [ "$phase" = soak ]; then grep -q "^SOAK_OK" "$out.log"; fi
+if grep -Ei 'Oops:|BUG:|Kernel panic|segmentation fault|EXT4-fs error|soft lockup' "$out.log"; then exit 1; fi
+if [ "$mode" = disk ]; then e2fsck -fn "$disk" | tee "$out.fsck"; fi

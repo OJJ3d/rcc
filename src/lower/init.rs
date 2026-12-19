@@ -1708,6 +1708,12 @@ impl<'a> Lowerer<'a> {
 
     // ---------- global registration ----------
 
+    fn record_visibility(&mut self, attrs: &[crate::ast::Attr], emitted: &str) {
+        if attr_str_arg(attrs, &["visibility"]).as_deref() == Some("hidden") {
+            self.out.hidden_symbols.insert(emitted.to_owned());
+        }
+    }
+
     pub(super) fn note_weak_extern(&mut self, emitted: &str) {
         let line = format!(".weak {}", emitted);
         if !self.out.top_asm.iter().any(|l| l == &line) {
@@ -1733,6 +1739,7 @@ impl<'a> Lowerer<'a> {
                 ExtDecl::Func(fd) => {
                     let sig = sig_of(&fd.ty);
                     let emitted = fd.asm_name.clone().unwrap_or_else(|| fd.name.clone());
+                    self.record_visibility(&fd.attrs, &emitted);
                     if fd.body.is_none() && has_attr_named(&fd.attrs, &["weak"]) {
                         self.note_weak_extern(&emitted);
                     }
@@ -1745,6 +1752,7 @@ impl<'a> Lowerer<'a> {
                     if decl.ty.is_func() {
                         let sig = sig_of(&decl.ty);
                         let emitted = decl.asm_name.clone().unwrap_or_else(|| decl.name.clone());
+                        self.record_visibility(&decl.attrs, &emitted);
                         if decl.init.is_none()
                             && (decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal)
                             && has_attr_named(&decl.attrs, &["weak"])
@@ -1760,6 +1768,7 @@ impl<'a> Lowerer<'a> {
                     // the emitted symbol name.
                     let reg_asm = if decl.storage == Storage::Register { decl.asm_name.clone() } else { None };
                     let emitted = if reg_asm.is_some() { decl.name.clone() } else { decl.asm_name.clone().unwrap_or_else(|| decl.name.clone()) };
+                    self.record_visibility(&decl.attrs, &emitted);
                     if (decl.storage == Storage::Extern || decl.storage == Storage::ExternThreadLocal)
                         && decl.init.is_none()
                         && has_attr_named(&decl.attrs, &["weak"])
