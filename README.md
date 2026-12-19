@@ -32,6 +32,18 @@ All three guests passed [HTTPS connectivity checks](docs/validation/evidence/net
 
 The AArch64 cold-boot series recorded one kernel fault. A separate AArch64 disk run also recorded a fault, and an earlier RISC-V attempt stopped at firmware. See the [complete guest test summary](docs/validation/evidence/guest-tests.tsv) and the [desktop guide](desktop/README.md) for the local kernel and guest files needed to run the experiment. These images are not part of the release archive.
 
+### Exactly where GCC is used
+
+| Build or test | GCC's role |
+| --- | --- |
+| [Linux x86 real-mode replay](docs/boot-validation/linux-build.md) | **None for the 20 setup C files.** The packaged rcc compiled all 20 with `-m16`. The replay reused existing assembly objects and the protected-mode kernel payload. GNU `ld` linked the setup stage, `objcopy` converted it to a flat binary, and Linux's image builder packaged the boot image. |
+| [Desktop kernel rebuild scripts](desktop/kernel) and [AArch64 source build](docs/boot-validation/linux-build.md) | GCC is the host compiler (`HOSTCC=gcc`) for build utilities that run on the build machine. The target C compiler is rcc. The scripts also use separate GNU binutils. |
+| [RISC-V 64 source build](docs/boot-validation/linux-build.md) | rcc compiled RV64 C. The local dispatcher sent the RV32 compatibility vDSO files to `riscv64-linux-gnu-gcc`. |
+| [SQLite Tcl tests](docs/validation/applications.md) | GCC ran the configure compiler checks and built host-side generators. rcc compiled the tested C code in `testfixture`. |
+| [Quick start](#quick-start) and [GDB test](docs/validation/toolchain.md#dwarf-debugging) | GCC is the final link driver for objects already compiled by rcc. The quick start uses it to add the system startup code and libc. The GDB test uses GCC with `-nostdlib`; the GNU linker preserves the DWARF sections. The [static ELF smoke test](docs/validation/toolchain.md#elf-linking) uses rcc's integrated linker instead. |
+| [Compiler comparisons](scripts/test_wsl.sh), [FFmpeg FATE](docs/validation/evidence/ffmpeg-6.1.txt), and [SQLite timing](docs/validation/benchmarks.md) | GCC builds separate reference binaries. In the comparison script, it also assembles the startup stubs for the GCC reference executables. The [GCC torture replay](docs/validation/gcc-torture.md) takes its tests from GCC's source tree but runs them with rcc. |
+| [QEMU 9.0.0 test build](docs/validation/evidence/qemu-9.0.0-build.txt) | The recorded host C compiler and link driver were rcc. The link used GNU `ld.bfd`, which is part of binutils, not the GCC C compiler. |
+
 ## Verified capabilities
 
 | Achievement | Evidence |
@@ -91,7 +103,7 @@ tar -xzf rcc-0.1.0-linux-x86_64.tar.gz
 RCC="$PWD/rcc-0.1.0-linux-x86_64/bin/rcc"
 ```
 
-Compile a program and link it with GCC:
+Compile the C source with rcc. Use GCC as the link driver for the resulting object:
 
 ```sh
 cat > hello.c <<'EOF'
