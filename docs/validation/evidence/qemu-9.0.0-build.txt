@@ -1,0 +1,11 @@
+Project version: 9.0.0
+C compiler for the host machine: $WORK/rcc-headed/target/release/rcc -m64 -mcx16 (gcc 14.2.0 "rcc (GCC-compatible C compiler) 14.2.0")
+C linker for the host machine: $WORK/rcc-headed/target/release/rcc -m64 -mcx16 ld.bfd 2.46
+[2459/2462] Linking target qemu-system-x86_64
+[2460/2462] Linking target qemu-system-aarch64
+[2462/2462] Linking target qemu-system-riscv64
+
+QMP startup results:
+x86_64: QEMU 9.0.0 configured machine, QMP status prelaunch, clean quit
+aarch64: QEMU 9.0.0 configured machine, QMP status prelaunch, clean quit
+riscv64: QEMU 9.0.0 configured machine, QMP status prelaunch, clean quit

@@ -1,0 +1,56 @@
+amd64
+
+Before reboot (last checksum check in the soak log):
+payload: OK
+hello_2.10-3build1_amd64.deb: OK
+bash_5.2.21-2ubuntu4_amd64.deb: OK
+
+After reboot (readback log using the stored manifest):
+payload: OK
+hello_2.10-3build1_amd64.deb: OK
+bash_5.2.21-2ubuntu4_amd64.deb: OK
+PERSISTENCE_OK
+VALIDATION_EXIT=0
+
+Manifest extracted from the current guest disk (read-only):
+807a99dd4023842cd298616b6b9ec4988c1cf741ac62180994da117962afe6ec  payload
+e68cf4365b7aa9c4e2af4af6eee1710d6f967059b7b4af62786e8870d7366333  hello_2.10-3build1_amd64.deb
+73de311a21e094e29ac01527d2b52226cc87fde0a5b57032902251b426d92c66  bash_5.2.21-2ubuntu4_amd64.deb
+
+arm64
+
+Before reboot (last checksum check in the soak log):
+payload: OK
+hello_2.10-3build1_arm64.deb: OK
+bash_5.2.21-2ubuntu4_arm64.deb: OK
+
+After reboot (readback log using the stored manifest):
+payload: OK
+hello_2.10-3build1_arm64.deb: OK
+bash_5.2.21-2ubuntu4_arm64.deb: OK
+PERSISTENCE_OK
+VALIDATION_EXIT=0
+
+Manifest extracted from the current guest disk (read-only):
+7bb8cb38dbdcbd93ceba9a958f8db9748548e800ceb4bf4fc721d0a612e26e06  payload
+56a75e65cc3fa5ef610ed8718fa5e77cf1a2737272c3bc447d83dc8701e712d7  hello_2.10-3build1_arm64.deb
+1cb8aa182b8124a5304b5d5cf24300e295c9f6ff22a2565fcecae686c0492f09  bash_5.2.21-2ubuntu4_arm64.deb
+
+riscv64
+
+Before reboot (last checksum check in the soak log):
+payload: OK
+hello_2.10-3build1_riscv64.deb: OK
+bash_5.2.21-2ubuntu4_riscv64.deb: OK
+
+After reboot (readback log using the stored manifest):
+payload: OK
+hello_2.10-3build1_riscv64.deb: OK
+bash_5.2.21-2ubuntu4_riscv64.deb: OK
+PERSISTENCE_OK
+VALIDATION_EXIT=0
+
+Manifest extracted from the current guest disk (read-only):
+53a6fdda78a987f6005552cf537e240433d292439daaee28c250d3f34533c8a3  payload
+98d4ff814224e0afa539d59dc3553e87696b1ce043f0956fadb7ad8a386e878a  hello_2.10-3build1_riscv64.deb
+cd868e39642c1fa2c0933966491fd6487902de472a3a53acead20919ab49528b  bash_5.2.21-2ubuntu4_riscv64.deb

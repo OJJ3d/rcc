@@ -1,0 +1,31 @@
+PHASE3_RESULT=FAIL
+fail_reason=boot verification failed (banner/INIT_ALIVE/rcc string missing); log=$WORK/riscv-dev/phase3-boot-final.log
+date=2026-12-17T22:09:41+01:00
+jobs=24 rcc_cache=off
+kernel_dir=$WORK/linux-6.9-riscv64-rcc
+baseline_dir=$WORK/linux-6.9-riscv64
+config_sha256=47c2d8fc9a0ed79a647e41bcc86fe6873e01c97b7e14b0d18ea939404bf3822f
+rcc_src=$WORK/rcc-source
+rcc_commit=839e78e955bbf3fa2ae0583c981da21405f9e618
+rcc_src_hash=f8696a8e35b56f3107c5ddef18e46ff817be698130f886135c82f3db827a1437
+rcc_bin=$WORK/riscv-dev/phase3-rcc-riscv64
+rcc_sha256=240bd009870e8e15f2d8dd30ff10c637a1a513d71c70b45e4e4ab61b3e13aaa2
+rcc_build_log=$WORK/riscv-dev/phase3-rcc-build.log
+rcc_dispatch=$WORK/riscv-dev/phase3-rcc-dispatch.py
+source_check=$WORK/riscv-dev/phase3-source-check.txt
+clean_before: o_count=2334
+build_rc=0 build_secs=2268 cc_count=2222 as_count=35 build_log=$WORK/riscv-dev/phase3-final-build.log
+clean_after: o_count=2325
+image=$WORK/linux-6.9-riscv64-rcc/arch/riscv/boot/Image
+image_size=75053568
+image_sha256=369778532cda4c9f406cc95d255c7c71b270d2a9afba4d580f98aea41e3f769d
+vmlinux_size=75876408
+vmlinux_sha256=8b679f97c3d54aaa7fc120d52185be7fc939bf3d5c737d8acb5f74f20da5ccf1
+system_map_sha256=594edaa6364a5cfe8818a959d1225c1addda36944e9bb7ecd562d052b9cbca0c
+boot_status=stopped found=0 panic=0 qemu_rc=0 boot_log=$WORK/riscv-dev/phase3-boot-final.log
+banner=[    0.000000] Linux version 6.9.0 ([build host]) (rcc (GCC-compatible C compiler) 14.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #18 SMP Thu Dec 17 22:07:25 CET 2026
+init_alive_count=0
+pre_bank=$WORK/obj-cache/riscv64/phase2-booted
+clean_bank=$WORK/obj-cache/riscv64/phase3-clean
+stale_bank_untouched=$WORK/obj-cache/riscv64/93af08e-base
+compat_vdso_note=rv32 compat_vdso TUs dispatched to riscv64-linux-gnu-gcc; all rv64 TUs use final rcc

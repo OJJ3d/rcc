@@ -1,0 +1,25 @@
+PHASE3_RESULT=PASS
+date=2026-12-17T21:28:18+01:00
+rcc_git_head=839e78e955bbf3fa2ae0583c981da21405f9e618 rcc_git_dirty=clean expect_head=839e78e
+jobs=24 rcc_cache=off
+kernel_dir=$WORK/linux-6.9-arm64-rcc
+baseline_dir=$WORK/linux-6.9-arm64
+config_sha256=9fb34fc870d300d07043a523927c40fc583ae70545b873c7cc31804aef41ed20
+rcc_git_head=839e78e955bbf3fa2ae0583c981da21405f9e618
+rcc_git_dirty=clean
+rcc_expect_head=839e78e
+rcc_real=$WORK/rcc-target-aarch64/release/rcc
+rcc_sha256=240bd009870e8e15f2d8dd30ff10c637a1a513d71c70b45e4e4ab61b3e13aaa2
+source_check=$WORK/aarch64-dev/phase3-source-check.txt
+build_rc=0 build_secs=286 build_log=$WORK/aarch64-dev/phase3-final-build.log
+image=$WORK/linux-6.9-arm64-rcc/arch/arm64/boot/Image
+image_size=12539912
+image_sha256=3f9430c20b78d85f9092132a98fb6f4fa4b33c0e197525f908a9f46010663f36
+vmlinux_size=13165760
+vmlinux_sha256=08bbf6dd00e92182d96248d228aca8cc5c113fed8cdb625f45074ce57e97385d
+boot_status=killed_found=1 boot_log=$WORK/aarch64-dev/m3-boot-final.log
+banner=Linux version 6.9.0 ([build host]) (rcc (GCC-compatible C compiler) 14.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #21 SMP Thu Dec 17 21:28:14 CET 2026
+init_alive_count=1
+bank=$WORK/obj-cache/aarch64/m3-booted
+pre_bank=$WORK/obj-cache/aarch64/m3-booted-p2
+phase1_preserved=$WORK/obj-cache/aarch64/m3-booted-phase1-preserved
