@@ -107,6 +107,10 @@ impl<'a> FnGen<'a> {
                         g.branch_fusions.insert(b.id.0, FusedCond::Alu { op: *op, a: *a, b: *bb, rty });
                     }
                     InstrKind::Load { ptr } => {
+                        // Fusing a load into the terminator re-reads memory at the
+                        // branch. Only safe when nothing later in the block can
+                        // alias-write that memory (e.g. `v = *p; *p = 0; if (v)`).
+                        if dii + 1 != func.blocks[dbi].instrs.len() { continue; }
                         let ty = &def.ty;
                         if ty.is_float() || ty.is_void() || is_aggregate(ty) || float_bits(ty).is_some() { continue; }
                         if !(ty.is_integer() || ty.is_pointer()) { continue; }
@@ -536,6 +540,13 @@ impl<'a> FnGen<'a> {
             for (d, c) in counts {
                 if c > 1 { g.shared_homes.insert(d); }
             }
+        }
+        if std::env::var("RCC_DBG_FN").map(|n| n == func.name).unwrap_or(false) {
+            let mut vh: Vec<(i64, u32)> = g.homes.iter().map(|(&v, &h)| (h, v)).collect();
+            vh.sort();
+            for (h, v) in vh { eprintln!("DBGHOME v={} h={}", v, h); }
+            for (&k, &v) in &phi_alias { eprintln!("DBGPHI {} -> {}", k, v); }
+            for (&k, &v) in &noop_cast_alias { eprintln!("DBGCAST {} -> {}", k, v); }
         }
         g.build_known_addrs();
         g.build_fold_ptr_ids();

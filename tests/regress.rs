@@ -236,3 +236,34 @@ int main(void) {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(code, 0);
 }
+
+#[test]
+fn branch_on_load_must_not_move_past_aliasing_store() {
+    // A load fused into a conditional branch must not be re-read after an
+    // intervening store through an aliasing pointer (PostgreSQL
+    // ExecEvalRowNullInt: `bool isnull = *op->resnull; *op->resnull = false;`).
+    let src = r#"
+__attribute__((noinline)) int g(_Bool *q) {
+    _Bool v = *q;
+    *q = 0;
+    if (v) return 7;
+    return 9;
+}
+__attribute__((noinline)) int h(int *p, int *q) {
+    int a = *p;
+    *q = 0;
+    return a ? 1 : 0;
+}
+int main(void) {
+    _Bool b = 1;
+    int x = 5, y = 0;
+    if (g(&b) != 7) return 1;
+    if (h(&x, &y) != 1) return 2;
+    if (h(&x, &x) != 1) return 3;
+    return 0;
+}
+"#;
+    assert_eq!(compile_and_run("load_fuse_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("load_fuse_o1", src, "-O1"), 0);
+    assert_eq!(compile_and_run("load_fuse_o2", src, "-O2"), 0);
+}
