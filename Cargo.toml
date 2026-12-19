@@ -1,9 +1,10 @@
 [package]
 name = "rcc"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-description = "From-scratch C compiler (Rust, std only) targeting Linux x86/x86-64 ELF"
+description = "C compiler for Linux x86, x86-64, AArch64, and RISC-V 64"
 license = "MIT"
+repository = "https://github.com/OJJ3d/rcc"
 
 [[bin]]
 name = "rcc"

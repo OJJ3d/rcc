@@ -10,40 +10,52 @@
 # point does not satisfy, so unaligned _start code faults under gcc alone.
 # rcc binaries keep the direct _start entry, as produced by a plain
 # rcc -nostdlib link.
-# Per-case lines go to /tmp/rcc-tests/results.txt; compiler logs per case
-# go to /tmp/rcc-tests/logs/. Exit status is 0 only when every rcc/GCC check
+# Each run writes results.txt and logs/ to its own temporary directory.
+# Exit status is 0 only when every rcc/GCC check
 # passes (a skipped -m32 subset is allowed); compiler mismatches, compile
 # failures, harness/test defects, and optimized-run mismatches exit 1.
-export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$PATH:$HOME/.cargo/bin"
 set -u
 
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$#" -gt 1 ]; then
+  printf 'Usage: bash %s [path-to-rcc]\n' "$0" >&2
+  exit 1
+fi
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
 CASES="$REPO/tests_rcc/cases"
-WORK=/tmp/rcc-tests
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/rcc-tests.XXXXXX")" || exit 1
 BIN="$WORK/bin"
 OBJ="$WORK/obj"
 LOGD="$WORK/logs"
 RESULTS="$WORK/results.txt"
-RCC="$REPO/target/debug/rcc"
 
-mkdir -p "$BIN" "$OBJ" "$LOGD"
-: > "$RESULTS"
+mkdir -p "$BIN" "$OBJ" "$LOGD" || exit 1
+: > "$RESULTS" || exit 1
 
 log() { printf '%s\n' "$*" | tee -a "$RESULTS"; }
 
-log "== build rcc =="
-if (cd "$REPO" && timeout 600 cargo build >"$LOGD/cargo.log" 2>&1); then
-  log "BUILD OK"
+if [ "$#" -eq 1 ]; then
+  RCC="$1"
+  [[ "$RCC" = /* ]] || RCC="$PWD/$RCC"
 else
-  log "BUILD FAIL (see $LOGD/cargo.log)"
-  tail -20 "$LOGD/cargo.log" || true
-  exit 1
+  BUILD_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
+  [[ "$BUILD_DIR" = /* ]] || BUILD_DIR="$REPO/$BUILD_DIR"
+  RCC="$BUILD_DIR/debug/rcc"
+  log "== build rcc =="
+  if (cd "$REPO" && timeout 600 cargo build --locked --target-dir "$BUILD_DIR" >"$LOGD/cargo.log" 2>&1); then
+    log "BUILD OK"
+  else
+    log "BUILD FAIL (see $LOGD/cargo.log)"
+    tail -20 "$LOGD/cargo.log" || true
+    exit 1
+  fi
 fi
 if [ ! -x "$RCC" ]; then
   log "RCC MISSING at $RCC"
   exit 1
 fi
-log "rcc: $($RCC --version 2>&1 | head -1)"
+log "rcc: $("$RCC" --version 2>&1 | head -1)"
 log "gcc: $(gcc --version 2>&1 | head -1)"
 
 cat > "$WORK/stub64.s" <<'EOF'
@@ -55,7 +67,10 @@ _start:
   xorl %edi, %edi
   syscall
 EOF
-gcc -c -o "$WORK/stub64.o" "$WORK/stub64.s" >"$LOGD/stub64.log" 2>&1 || log "WARN stub64 build failed"
+if ! gcc -c -o "$WORK/stub64.o" "$WORK/stub64.s" >"$LOGD/stub64.log" 2>&1; then
+  log "Cannot assemble the x86-64 GCC test stub (see $LOGD/stub64.log)"
+  exit 1
+fi
 
 cat > "$WORK/stub32.s" <<'EOF'
 .globl _start
@@ -66,7 +81,10 @@ _start:
   xorl %ebx, %ebx
   int $0x80
 EOF
-gcc -m32 -c -o "$WORK/stub32.o" "$WORK/stub32.s" >"$LOGD/stub32.log" 2>&1 || true
+m32_stub_ok=0
+if gcc -m32 -c -o "$WORK/stub32.o" "$WORK/stub32.s" >"$LOGD/stub32.log" 2>&1; then
+  m32_stub_ok=1
+fi
 
 run_pass=0; run_rcc_compile_fail=0; run_exit_mismatch=0; run_gcc_fail=0; run_total=0
 co_pass=0; co_rcc_fail=0; co_gcc_fail=0; co_total=0
@@ -185,7 +203,7 @@ EOF
 
 probe_cc=1
 probe_exit="na"
-if [ -f "$WORK/stub32.o" ]; then
+if [ "$m32_stub_ok" -eq 1 ]; then
   timeout 30 gcc -m32 -nostdlib -static -D_start=real_start -o "$WORK/probe32" "$WORK/probe32.c" "$WORK/stub32.o" >"$LOGD/probe32.gcc.log" 2>&1
   probe_cc=$?
   if [ "$probe_cc" -eq 0 ]; then
@@ -224,7 +242,7 @@ if [ "$probe_cc" -eq 0 ] && [ "$probe_exit" = "42" ]; then
   done
 else
   m32_skip=1
-  log "M32 SKIP gcc -m32 unavailable or probe failed (gcc_cc=$probe_cc probe_exit=$probe_exit, see $LOGD/probe32.gcc.log)"
+  log "M32 SKIP gcc -m32 unavailable or probe failed (gcc_cc=$probe_cc probe_exit=$probe_exit, see $LOGD)"
 fi
 
 log "SUMMARY run: pass=$run_pass rcc_compile_fail=$run_rcc_compile_fail exit_mismatch=$run_exit_mismatch gcc_fail_testbug=$run_gcc_fail total=$run_total"
