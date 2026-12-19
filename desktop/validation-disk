@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../validation"
+case $1 in amd64|arm64|riscv64) a=$1;; *) exit 2;; esac
+archive=ubuntu-base-24.04.4-base-$a.tar.gz
+gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg SHA256SUMS.gpg SHA256SUMS
+grep -F "*$archive" SHA256SUMS | sha256sum -c -
+test ! -e "$a.ext4"
+work=$(mktemp -d "$PWD/prepare-$a.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/root"
+truncate -s 768M "$work/disk"
+fakeroot bash -eu -c '
+  tar --same-owner --same-permissions -xzf "$1" -C "$2/root"
+  cd "$2/root"
+  mkdir -p etc/ssl/certs
+  cp /etc/ssl/certs/ca-certificates.crt etc/ssl/certs/
+  echo "nameserver 10.0.2.3" >etc/resolv.conf
+  chmod 1777 tmp
+  mkfs.ext4 -q -F -d . ../disk
+' bash "$archive" "$work"
+debugfs -R 'stat /usr/bin/dpkg' "$work/disk" 2>/dev/null |grep -E 'User: +0 +Group: +0'
+mv -n "$work/disk" "$a.ext4"

@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+source "$(dirname "$0")/machine"
+sha256sum "$kernel" desktop.cpio >candidate.sha256
+status=0
+timeout 55 "${qemu[@]}" -m 1536 -smp 1 -kernel "$kernel" -initrd desktop.cpio -append "console=$serial rdinit=/start panic=-1 rcc_nettest" -display none -serial stdio -monitor none -no-reboot -netdev user,id=n0 -device "$nic,netdev=n0" </dev/null >test.log 2>&1 || status=$?
+tail -18 test.log
+[ "$status" = 124 ]
+! grep -Ei 'segmentation fault|Kernel panic|Oops:|Bad address' test.log || exit 1
+grep -E 'CLOCK_OK [0-9]+' test.log
+grep -E "HTTPS status=200 remote=.+ verification=0" test.log
+grep -q "^NETWORK_OK" test.log
+for match in 'created VNC server' ' jwm' ' xterm' ' xclock'; do grep -F "$match" test.log; done
+sha256sum -c candidate.sha256
+mv candidate.sha256 verified.sha256

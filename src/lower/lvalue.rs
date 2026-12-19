@@ -78,7 +78,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Ident(name) => {
                 if let Some(var) = self.lookup_var(name) {
                     return match var.kind {
-                        VarKind::Local(a) => LValue { addr: a, ty: var.ty, bf: None },
+                        VarKind::Local(a, _) => LValue { addr: a, ty: var.ty, bf: None },
                         VarKind::Capture(idx) => {
                             let ty = var.ty.clone();
                             let a = self.capture_ptr(idx, &ty, span);
@@ -113,7 +113,7 @@ impl<'a> Lowerer<'a> {
                     // through it cannot set the static chain (no trampoline
                     // yet); direct calls by name are handled in eval_call_node.
                     let fty = match &info.sig {
-                        Some(sg) => Type::func(sg.ret.clone(), sg.params.clone(), sg.variadic),
+                        Some(sg) => sg.as_type(),
                         None => Type::func(Type::int(32, true), vec![], true),
                     };
                     let a = self.const_global(&info.mangled, 0, Type::ptr(fty.clone()), span);

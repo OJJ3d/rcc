@@ -2507,6 +2507,7 @@ fn process_c(
         eprint!("--- IR before opt ---\n{}", crate::ir::dump_module(&ir));
     }
     crate::opt::optimize(&mut ir, d.opt_level, &tgt.model);
+    ir.emit_used_visibility();
     check_attr_diags(&ir, &tu, &map)?;
     if std::env::var_os("RCC_DUMP_IR").is_some() {
         eprint!("--- IR after opt ---\n{}", crate::ir::dump_module(&ir));

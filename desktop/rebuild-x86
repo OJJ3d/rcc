@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+(cd kernels/x86 && nm -A -u vmlinux.a | awk -F: '/__get_user_/ {print $2}' | sort -u >../../vm/reg-users)
+grep -qx fs/exec.o vm/reg-users
+while read -r obj; do rm -f "kernels/x86/$obj"; done <vm/reg-users
+rm -f kernels/x86/drivers/virtio/virtio_ring.o kernels/x86/drivers/net/virtio_net.o
+desktop/kernel x86

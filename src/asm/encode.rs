@@ -804,18 +804,23 @@ pub(super) fn enc_binary(insn: &Insn, norm: &Norm, ctx: Ctx, out: &mut Vec<u8>, 
     // immediate source
     if matches!(src, Operand::Imm(_) | Operand::ImmSym(..)) {
         if is_mov { return mov_imm(insn, norm, ctx, out, pp, sz); }
-        if is_test {
-            let opb: u8 = if sz == 1 { 0xF6 } else { 0xF7 };
-            emit_rm_op(out, pp, insn, norm, ctx, None, sz, None, 1, &[opb], Some(0))?;
-            let (fsz, ak, pk) = match sz { 1 => (1u8, FixKind::Abs8, FixKind::Pc8), 2 => (2, FixKind::Abs16, FixKind::Pc16), _ => (4, FixKind::Abs32S, FixKind::Pc32) };
-            return imm_bytes(out, pp, src, fsz, ak, pk);
+        let short = !is_test && sz != 1 && const_imm(src).is_some_and(fits_i8);
+        let fsz = if short { 1 } else { sz.min(4) };
+        if norm.hw16 && !short && op_reg(dst) == Some(Reg::RAX) {
+            // Accumulator immediates omit ModR/M. Keep sign-extended imm8 when shorter.
+            emit_start_b(out, norm, None, op16_for(norm, sz), false, false, false, ctx);
+            let opcode = if is_test { 0xa8 } else { 0x04 + 8 * alu.unwrap() };
+            out.push(opcode + u8::from(sz != 1));
+        } else {
+            let opcode = match (is_test, sz, short) {
+                (true, 1, _) => 0xf6,
+                (true, _, _) => 0xf7,
+                (_, 1, _) => 0x80,
+                (_, _, true) => 0x83,
+                _ => 0x81,
+            };
+            emit_rm_op(out, pp, insn, norm, ctx, None, sz, None, 1, &[opcode], Some(alu.unwrap_or(0) as u32))?;
         }
-        let idx = alu.unwrap();
-        let (opcode, fsz): (u8, u8) = if sz == 1 { (0x80, 1) }
-            else if let Some(v) = const_imm(src) {
-                if fits_i8(v) { (0x83, 1) } else if sz == 2 { (0x81, 2) } else { (0x81, 4) }
-            } else if sz == 2 { (0x81, 2) } else { (0x81, 4) };
-        emit_rm_op(out, pp, insn, norm, ctx, None, sz, None, 1, &[opcode], Some(idx as u32))?;
         let (ak, pk) = match fsz { 1 => (FixKind::Abs8, FixKind::Pc8), 2 => (FixKind::Abs16, FixKind::Pc16), _ => (FixKind::Abs32S, FixKind::Pc32) };
         return imm_bytes(out, pp, src, fsz, ak, pk);
     }

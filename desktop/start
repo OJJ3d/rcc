@@ -1,0 +1,31 @@
+#!/bin/sh
+export PATH=/bin:/usr/bin:/usr/sbin HOME=/root DISPLAY=:1 USER=root SHELL=/bin/sh LANG=C
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm /tmp/.X11-unix
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+chmod 1777 /tmp /tmp/.X11-unix
+hostname rcc
+ip link set lo up
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2 dev eth0
+if grep -qw rcc_nettest /proc/cmdline; then /bin/check-network; fi
+cd /root
+uname -a
+echo "CLOCK_OK $(date +%s)"
+Xtigervnc :1 -geometry 1024x700 -depth 24 -SecurityTypes None -localhost no -rfbport 5901 -desktop 'RCC Linux 6.9' -nolisten tcp -ac -fp /usr/share/fonts/X11/misc &
+server=$!
+for n in $(seq 1 100); do [ -S /tmp/.X11-unix/X1 ] && break; sleep .1; done
+sleep 1
+jwm &
+sleep 1
+xterm -title 'RCC Linux' -geometry 88x25+36+44 -bg '#121d30' -fg '#e0f2ff' -fn "-misc-fixed-medium-r-normal--18-120-100-100-c-90-iso8859-1" -e /bin/sh -c 'uname -a; echo; echo "RCC Linux 6.9  /  BusyBox shell"; exec /bin/sh -i' &
+sleep 1
+xclock -geometry 138x138-26+48 &
+ps
+wait $server
+exec /bin/sh

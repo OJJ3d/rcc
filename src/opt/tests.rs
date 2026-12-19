@@ -166,7 +166,7 @@ fn prune_unreachable_blocks_even_at_o0() {
         ctor_priority: None,
         dtor_priority: None,
     };
-    let mut m = IrModule { functions: vec![f], globals: vec![], top_asm: vec![], tls_globals: vec![] };
+    let mut m = IrModule { functions: vec![f], ..IrModule::default() };
     optimize(&mut m, OptLevel::O0, &model);
     assert_eq!(m.functions[0].blocks.len(), 2);
     assert!(!has_const(&m, 99));

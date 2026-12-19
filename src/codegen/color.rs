@@ -136,6 +136,7 @@ pub(super) fn color_value_homes(
     entry_defs: &HashSet<u32>,
     entry_idx: usize,
     term_extra_uses: &HashMap<u32, Vec<ValueId>>,
+    returns_twice_calls: &HashSet<u32>,
 ) -> Vec<usize> {
     let n = colorable.len();
     if n == 0 {
@@ -296,6 +297,22 @@ pub(super) fn color_value_homes(
                 || matches!(ins.kind, InstrKind::Alloca { count: None })
             {
                 continue;
+            }
+            if returns_twice_calls.contains(&ins.id.0) {
+                // A later longjmp can resume after this call even after the
+                // first-return path has run. Keep each live home distinct
+                // from every value that path may write before returning again.
+                for i in 0..n {
+                    if live[i >> 6] & (1u64 << (i & 63)) == 0 {
+                        continue;
+                    }
+                    for j in 0..n {
+                        if i != j {
+                            adj[i][j >> 6] |= 1u64 << (j & 63);
+                            adj[j][i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                }
             }
             let mut ops: Vec<ValueId> = Vec::new();
             push_instr_operands(&ins.kind, &mut ops);
@@ -466,11 +483,11 @@ mod tests {
         let idx = |v: u32| colorable.iter().position(|&x| x == v).unwrap();
         // Canary: this shape must still make %2 reuse %10's slot when the
         // fused operands are not counted, otherwise the test proves nothing.
-        let plain = color_value_homes(&blocks, &colorable, &def_block_of, &entry_defs, 0, &HashMap::new());
+        let plain = color_value_homes(&blocks, &colorable, &def_block_of, &entry_defs, 0, &HashMap::new(), &HashSet::new());
         assert_eq!(plain[idx(2)], plain[idx(10)], "shape no longer exhibits the collision");
         let mut extra: HashMap<u32, Vec<ValueId>> = HashMap::new();
         extra.insert(0, vec![ValueId(10), ValueId(11)]);
-        let fused = color_value_homes(&blocks, &colorable, &def_block_of, &entry_defs, 0, &extra);
+        let fused = color_value_homes(&blocks, &colorable, &def_block_of, &entry_defs, 0, &extra, &HashSet::new());
         assert_ne!(fused[idx(2)], fused[idx(10)]);
         assert_ne!(fused[idx(2)], fused[idx(11)]);
     }

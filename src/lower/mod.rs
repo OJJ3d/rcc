@@ -189,11 +189,20 @@ struct FuncSig {
     ret: Type,
     params: Vec<Type>,
     variadic: bool,
+    returns_twice: bool,
+}
+
+impl FuncSig {
+    fn as_type(&self) -> Type {
+        let mut ty = Type::func(self.ret.clone(), self.params.clone(), self.variadic);
+        ty.returns_twice = self.returns_twice;
+        ty
+    }
 }
 
 fn sig_of(ty: &Type) -> Option<FuncSig> {
     let (ret, params, variadic) = ty.func_parts()?;
-    Some(FuncSig { ret: ret.clone(), params: params.to_vec(), variadic })
+    Some(FuncSig { ret: ret.clone(), params: params.to_vec(), variadic, returns_twice: ty.is_returns_twice_func() })
 }
 
 #[derive(Clone, Debug)]
@@ -214,7 +223,7 @@ struct GlobalSym {
 
 #[derive(Clone, Debug)]
 enum VarKind {
-    Local(ValueId),
+    Local(ValueId, Option<String>),
     Global(String),
     /// Enclosing-function automatic captured by a nested function: slot
     /// index into the static-chain array (pointers to the variables).

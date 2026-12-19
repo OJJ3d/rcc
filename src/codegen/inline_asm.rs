@@ -81,8 +81,14 @@ impl<'a> FnGen<'a> {
         };
         // choose kinds
         for d in descs.iter_mut() {
-            let c = d.constraint.clone();
+            let c = d.constraint.split(':').next().unwrap().to_owned();
             let vty = value_ty_for(d, self);
+            if let Some((_, rest)) = c.split_once('{') {
+                if let Some(reg) = rest.split_once('}').and_then(|(name, _)| Reg::from_name(name)) {
+                    d.kind = Kind::Specific(reg);
+                    continue;
+                }
+            }
             let mut specific: Option<Reg> = None;
             for ch in c.chars() {
                 specific = match ch {
@@ -259,6 +265,9 @@ impl<'a> FnGen<'a> {
                 used_base.push(br);
                 d.base_reg = Some(br);
                 d.mem_text = Some(format!("({})", br.name(self.ptr_sz as u8)));
+            }
+            if let Some((_, seg @ ("gs" | "fs"))) = d.constraint.split_once(':') {
+                d.mem_text = d.mem_text.take().map(|mem| format!("%{}:{}", seg, mem));
             }
         }
         // operand text fn

@@ -2281,7 +2281,9 @@ impl Asm {
         for i in order {
             let e = &ents[i];
             final_idx.insert(e.name.clone(), symbols.len());
-            symbols.push(ObjSymbol::new(&e.name, e.bind, e.ty, e.shndx, e.value, e.size));
+            let mut symbol = ObjSymbol::new(&e.name, e.bind, e.ty, e.shndx, e.value, e.size);
+            symbol.other = e.other;
+            symbols.push(symbol);
         }
         SymTab { symbols, final_idx, sec_sym }
     }

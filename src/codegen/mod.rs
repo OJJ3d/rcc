@@ -124,7 +124,7 @@ pub fn compile_module(
         pic: opts.pic,
     };
     let tls: HashSet<String> = m.tls_globals.iter().cloned().collect();
-    let ctx = ModCtx { funcs: &m.functions, globals: &m.globals, target, structs, model, opts, tls };
+    let ctx = ModCtx { funcs: &m.functions, globals: &m.globals, hidden: &m.hidden_symbols, target, structs, model, opts, tls };
     for raw in &m.top_asm {
         prog.items.push(AsmItem::RawText(raw.clone()));
     }
@@ -202,6 +202,7 @@ struct ModCtx<'a> {
     structs: &'a StructTable,
     model: &'a DataModel,
     opts: CodeGenOpts,
+    hidden: &'a std::collections::BTreeSet<String>,
     tls: HashSet<String>,
 }
 
@@ -213,7 +214,7 @@ impl<'a> ModCtx<'a> {
         self.globals.iter().any(|g| g.name == name)
     }
     fn defined_local(&self, name: &str) -> bool {
-        if name.starts_with(".L") { return true; }
+        if name.starts_with(".L") || self.hidden.contains(name) { return true; }
         for g in self.globals { if g.name == name { return g.is_static; } }
         for f in self.funcs { if f.name == name { return f.is_static; } }
         false

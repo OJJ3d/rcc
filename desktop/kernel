@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+export RCC_CACHE=off CPATH=$HOME/work/libelf-root/usr/include LIBRARY_PATH=$HOME/work/libelf-root/usr/lib/x86_64-linux-gnu
+case $1 in
+ arm) arch=arm64; cross=aarch64-linux-gnu-; image=Image;;
+ x86) arch=x86_64; cross=; image=bzImage;;
+esac
+ln -sf rcc target/release/${cross}rcc-guest
+export RCC_REAL=$PWD/target/release/${cross}rcc-guest
+cd kernels/$1
+args=(ARCH=$arch CROSS_COMPILE=$cross HOSTCC=gcc CC=$HOME/work/ccwrap.py -j4)
+for key in MULTIUSER POSIX_TIMERS FUTEX EPOLL SHMEM BINFMT_SCRIPT NET UNIX INET PACKET PROC_FS SYSFS TMPFS UNIX98_PTYS SYSVIPC EVENTFD SIGNALFD TIMERFD FILE_LOCKING ADVISE_SYSCALLS MISC_FILESYSTEMS NETDEVICES NET_CORE VIRTIO_MENU VIRTIO VIRTIO_MMIO VIRTIO_NET PCI PCI_HOST_GENERIC VIRTIO_PCI RTC_CLASS RTC_DRV_PL031 PRINTK DEVTMPFS; do scripts/config -e "$key"; done
+make "${args[@]}" olddefconfig
+if [ "$1" = arm ]; then
+  rm -f arch/arm64/kernel/vdso/*.o arch/arm64/kernel/vdso-wrap.o arch/arm64/kernel/vdso.o
+else
+  rm -f arch/x86/entry/vdso/*.o kernel/time/vsyscall.o arch/x86/boot/*.o
+fi
+make "${args[@]}" "$image"

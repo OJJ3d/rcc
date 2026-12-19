@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+trap 'echo FAILED_LINE=$LINENO' ERR
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cd /root
+source /etc/os-release
+echo "$PRETTY_NAME $(dpkg --print-architecture)"
+read -r url file bytes digest </tmp/package
+url=${url//\'/}
+host=${url#https://}; host=${host%%/*}
+fetch() {
+  getent ahostsv4 "$host" >dns.out
+  head -1 dns.out
+  rm -f "/tmp/$file.new"
+  timeout 35 /usr/lib/apt/apt-helper download-file "$url" "/tmp/$file.new" "$digest"
+  echo "${digest#*:}  /tmp/$file.new" | sha512sum -c -
+  test "$(stat -c %s "/tmp/$file.new")" = "$bytes"
+  mv "/tmp/$file.new" "$file"
+}
+if grep -qw readback /proc/cmdline; then
+  sha256sum -c manifest
+  dpkg-query -W hello
+  hello
+  echo PERSISTENCE_OK
+  exit 0
+fi
+fetch
+(
+  read -r url file bytes digest </tmp/large
+  url=${url//\'/}
+  fetch
+  echo "LARGE_OK bytes=$bytes"
+  cp "$file" corrupt
+  printf x >>corrupt
+  if echo "${digest#*:}  corrupt" | sha512sum -c --status -; then exit 1; fi
+  rm corrupt
+  echo CORRUPTION_REJECTED
+)
+echo TRANSFER_OK
+if ! dpkg -s hello >/dev/null 2>&1; then dpkg -i "./$file"; fi
+dpkg-query -W -f='${Status}\n' hello | grep -x 'install ok installed'
+hello | grep -F 'Hello, world!'
+echo PACKAGE_OK
+cpus=$(nproc)
+echo ONLINE=$cpus
+if grep -qw dualcheck /proc/cmdline; then test "$cpus" -ge 2; fi
+dd if=/dev/urandom of=payload bs=1M count=2 status=none
+sha256sum payload "$file" bash_*.deb >manifest
+round() {
+  local pids=() j pid
+  for j in 0 1 2 3; do
+    (taskset -c "$((j%cpus))" sha256sum payload >"out$j" && cmp -s "out$j" first) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do wait "$pid"; done
+  sha256sum -c manifest
+}
+head -1 manifest >first
+round
+echo WORKERS_OK
+if grep -qw soak /proc/cmdline; then
+  start=$SECONDS; n=0
+  while (( SECONDS-start < 300 )); do
+    fetch & net=$!
+    round
+    wait "$net"
+    sync
+    n=$((n+1)); echo "ROUND=$n TIME=$((SECONDS-start))"
+    sleep 10
+  done
+  echo "SOAK_OK rounds=$n seconds=$((SECONDS-start))"
+fi
+sync

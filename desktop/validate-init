@@ -1,0 +1,29 @@
+#!/tools/busybox sh
+export PATH=/tools:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LANG=C
+/tools/busybox --install -s /tools
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev
+ip link set lo up
+ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0
+ip route add default via 10.0.2.2
+uname -a
+cat /sys/devices/system/cpu/online
+root=/
+if grep -qw diskcheck /proc/cmdline; then
+  root=/mnt
+  mount -t ext4 /dev/vda /mnt || { echo MOUNT_FAILED; reboot -f; }
+  for dir in proc sys dev; do mount --bind /$dir /mnt/$dir || exit 1; done
+fi
+chmod 1777 "$root/tmp"
+cp /tools/exercise /tools/package /tools/large "$root/tmp/"
+chroot "$root" /bin/bash /tmp/exercise
+rc=$?
+sync
+if [ "$root" = /mnt ]; then
+  for dir in dev sys proc; do umount /mnt/$dir || rc=1; done
+  umount /mnt || rc=1
+fi
+echo VALIDATION_EXIT=$rc
+reboot -f

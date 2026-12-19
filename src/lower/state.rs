@@ -199,7 +199,7 @@ impl<'a> Lowerer<'a> {
     pub(super) fn automatic_addr(&mut self, name: &str, span: Span) -> Option<ValueId> {
         let var = self.lookup_var(name)?;
         match var.kind {
-            VarKind::Local(a) => Some(a),
+            VarKind::Local(a, _) => Some(a),
             VarKind::Capture(idx) => Some(self.capture_ptr(idx, &var.ty, span)),
             VarKind::Global(_) => None,
         }
@@ -210,7 +210,7 @@ impl<'a> Lowerer<'a> {
         let mut out: HashMap<String, Type> = HashMap::new();
         for scope in self.scopes[self.scope_floor..].iter().rev() {
             for (n, v) in scope {
-                if matches!(v.kind, VarKind::Local(_) | VarKind::Capture(_)) && !out.contains_key(n) {
+                if matches!(v.kind, VarKind::Local(..) | VarKind::Capture(_)) && !out.contains_key(n) {
                     out.insert(n.clone(), v.ty.clone());
                 }
             }
@@ -441,7 +441,7 @@ impl<'a> Lowerer<'a> {
         // Build the chain: [n]ptr array of addresses of captured variables.
         let elem_ty = Type::ptr(Type::void());
         let n = captures.len().max(1);
-        let chain_ty = Type { kind: TypeKind::Array { elem: Box::new(elem_ty.clone()), len: ArrayLen::Const(n) }, quals: Default::default(), align_override: None, is_vector: false, noreturn: false };
+        let chain_ty = Type { kind: TypeKind::Array { elem: Box::new(elem_ty.clone()), len: ArrayLen::Const(n) }, quals: Default::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false };
         let chain = self.alloca_temp(&chain_ty, span);
         for (idx, (cname, _)) in captures.iter().enumerate() {
             if let Some(addr) = self.automatic_addr(cname, span) {

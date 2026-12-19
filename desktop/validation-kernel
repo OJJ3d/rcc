@@ -1,0 +1,13 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")/.."
+case $1 in arm) arch=arm64; cross=aarch64-linux-gnu-; image=Image;; x86) arch=x86_64; cross=; image=bzImage;; *) exit 2;; esac
+if ! test -d validation/$1; then cp -a kernels/$1 validation/$1; fi
+export RCC_CACHE=off RCC_REAL=$PWD/target/release/${cross}rcc-guest CPATH=$HOME/work/libelf-root/usr/include LIBRARY_PATH=$HOME/work/libelf-root/usr/lib/x86_64-linux-gnu
+cd validation/$1
+args=(ARCH=$arch CROSS_COMPILE=$cross HOSTCC=gcc CC=$HOME/work/ccwrap.py -j4)
+scripts/config -e SMP -e BLOCK -e BLK_DEV -e VIRTIO_BLK -e EXT4_FS -e PCI_MSI -e KEYS -e INOTIFY_USER -e DNOTIFY -e FSNOTIFY -e TMPFS_XATTR
+if [ "$1" = x86 ]; then scripts/config --set-val NR_CPUS 4 -e X86_MPPARSE; fi
+make "${args[@]}" olddefconfig
+for k in SMP BLOCK VIRTIO_BLK EXT4_FS; do grep -x "CONFIG_$k=y" .config; done
+make "${args[@]}" "$image"

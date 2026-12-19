@@ -181,7 +181,7 @@ impl<'a> Lowerer<'a> {
     pub(super) fn find_complex_type(&self, elem: &Type) -> Option<Type> {
         for (i, s) in self.structs().structs.iter().enumerate() {
             if s.is_complex && s.fields.len() >= 2 && s.fields[0].ty == *elem {
-                return Some(Type { kind: TypeKind::Struct(i as u32), quals: crate::ast::Quals::default(), align_override: None, is_vector: false, noreturn: false });
+                return Some(Type { kind: TypeKind::Struct(i as u32), quals: crate::ast::Quals::default(), align_override: None, is_vector: false, noreturn: false, returns_twice: false });
             }
         }
         None
