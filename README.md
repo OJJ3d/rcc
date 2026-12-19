@@ -63,6 +63,62 @@ bash scripts/test_wsl.sh
 
 The [comparison suite](scripts/test_wsl.sh) compiles C programs with rcc and GCC and compares their exit codes. It also checks optimized builds, preprocessing, and assembly output. See `/tmp/rcc-tests/results.txt` for individual results.
 
+## Validation and benchmarks
+
+These results come from rcc at commit `126cf23` on 2026-12-19. The host was x86-64 Linux under WSL on an AMD Ryzen 9 8940HX, with Rust 1.100.1 and GCC 15.2.0.
+
+### Repository tests
+
+| Check | Result |
+| --- | ---: |
+| Rust unit tests | 150/150 |
+| Compiler regression tests | 11/11 |
+| GCC comparison: execution | 48/48 |
+| Compile only | 144/144 |
+| Optimized execution | 144/144 |
+| Preprocessing and assembly | 48/48 |
+| 32-bit execution | 13/13 |
+| Symbol visibility and relocations | 3/3 targets |
+
+The 397 comparison checks reuse C programs across modes. The compiler passed the visibility checks for x86-64, AArch64, and RISC-V 64.
+
+### GCC C torture
+
+The [GCC 17 C torture suite](https://gcc.gnu.org/onlinedocs/gccint/c-torture.html) at `b450cd3fd` ran with rcc at `-O0` and `-O2` across the execute, compile, ieee, and builtins groups. A pass means the case compiled, linked, and exited 0 within the limits.
+
+| Category | Count |
+| --- | ---: |
+| pass | 7,557 |
+| build-error | 103 |
+| nonzero exit | 50 |
+| timeout | 4 |
+| Total | 7,714 |
+
+The suite has 3,857 test files. Each file runs twice, once per optimization level, for 7,714 jobs. The harness skips cases that require unsupported target features or flags such as `-m32`, `-fwrapv`, or `-march`, and applies a 90 s compile limit and a 10 s run limit.
+
+### SQLite
+
+| Check | Result |
+| --- | --- |
+| SQLite 3.46.1 amalgamation compiled by rcc | pass |
+| Driver smoke test: open, create, insert, select | pass, 2 rows returned |
+| TCL veryquick suite (testfixture built by rcc) | 0 errors out of 318,400 tests |
+
+The driver test links `sqlite3.c` compiled with `rcc -O2` against a small C driver. It prints `libversion=3.46.1` and the rows `id=1;name=alice;val=1.5` and `id=2;name=bob;val=2.25`.
+
+The veryquick suite used SQLite 3.45.3 test sources. The test harness, `tclsqlite.c`, and the SQLite core were compiled by rcc into `testfixture`, which ran `test/veryquick.test` on 2026-12-19.
+
+### SQLite speed benchmark
+
+The benchmark compiles the SQLite 3.46.0 amalgamation with each compiler at `-O0` and `-O2`. It then runs the same SQL workload in both binaries, with a 100,000-row table, aggregates, sorts, indexes, joins, updates, and deletes. Elapsed time is wall clock for one run each.
+
+| Binary | -O0 elapsed | -O2 elapsed | -O0 peak RSS | -O2 peak RSS | -O0 size | -O2 size |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GCC 15.2.0 | 1.69 s | 0.43 s | 7.9 MB | 7.6 MB | 1,668,160 bytes | 1,448,096 bytes |
+| rcc | 3.56 s | 1.84 s | 13.8 MB | 9.2 MB | 8,476,200 bytes | 2,756,304 bytes |
+
+Both compilers passed all 5 crash tests that the benchmark script defines, with no crashed binary. Both runs used the same machine and session. The figures are one run per binary and optimization level, so they are a ballpark, not a tuned comparison.
+
 ## Linux desktop experiment
 
 The [desktop guide](desktop/README.md) explains how to boot Linux desktops under QEMU on x86-64, ARM64, and RISC-V. The scripts depend on local kernel trees and guest filesystems that aren't in the repository.
