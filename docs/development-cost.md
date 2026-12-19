@@ -1,8 +1,23 @@
-# Historical AI development expenditure
+# AI development expenditure
 
-**$5.90 recorded · $101.89 estimated at paid API rates**
+## Release audit
 
-These are two views of the same historical audit. The totals do not cover the later release packaging, interactive terminal captures, native `-m16` replay, or the application validation reported in the README. No updated, task-attributed spend total is available for those results.
+The refreshed OpenCode snapshot at **2026-12-19 18:41:29 UTC** covers the compiler and desktop development streams, the independent test audit, the initial GitHub release work, and the follow-up public validation and release session. That follow-up includes the native `-m16` replay, linker and DWARF checks, QEMU and FFmpeg checks, interactive terminal challenges, and release preparation through the snapshot. The snapshot does not include work after the cutoff, including the final asset upload.
+
+| Session group | Sessions | Uncached input | Cache reads | Cache writes | Output | Reasoning | Recorded USD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler development | 67 | 88,568,988 | 7,412,330,074 | 0 | 5,783,566 | 9,443,742 | $3.89 |
+| Desktop development | 2 | 3,041,077 | 248,794,554 | 973,494 | 276,077 | 248,087 | $2.01 |
+| Independent test audit | 1 | 393,487 | 14,648,192 | 0 | 45,218 | 77,152 | $0.00 |
+| Initial release | 1 | 1,801,445 | 26,701,227 | 0 | 50,681 | 35,262 | $0.00 |
+| Public validation and release preparation | 1 | 329,394 | 30,848,342 | 0 | 66,416 | 12,397 | $0.00 |
+| **Total** | **72** | **94,134,391** | **7,733,322,389** | **973,494** | **6,221,958** | **9,816,640** | **$5.90** |
+
+Total traffic was **7,844,468,872 tokens**, up **187,985,600** from the original snapshot. Recorded spend was **$5.897909** before rounding. The later validation and release sessions recorded zero charges. The counters do not establish whether that work was subsidized, covered by a subscription, or simply missing a charge record.
+
+The refresh selected the five rcc session roots by project and task, followed each root's parent–child links, and summed the session counters once per distinct session. It does not allocate shared-session costs to individual milestones. No updated paid-rate estimate is reported; the original rate model below is tied to the earlier snapshot.
+
+## Original audit
 
 [Anthropic reported just under $20,000 in API costs for CCC](https://www.anthropic.com/engineering/building-c-compiler#evaluation). Using $20,000 as a rounded reference gives nominal ratios of about 3,390× against rcc's recorded counters and 196× against its estimated paid-rate cost. The projects used different models, accounting, and development methods. These ratios do not measure the cost of producing equivalent compilers.
 
