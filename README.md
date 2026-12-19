@@ -104,9 +104,56 @@ OpenCode session counters as of December 19, 2026, at 15:05:30 UTC:
 | **Total tokens including cache traffic** | **7,434,482,964** | **222,000,308** | **7,656,483,272** |
 | Cache reads as a share of input | 98.82% | 98.22% | 98.80% |
 | **Recorded cost in USD** | **$3.89** | **$2.01** | **$5.90** |
+| **Estimated unsubsidised cost in USD** | **$46.36** | **$55.53** | **$101.89** |
 
 The audit counted each development session and its descendants once. It excludes the separate testing audit and release session. Both streams were active at the cutoff, so the figures include work in progress and aren't costs per commit.
 
 The total sums all five token categories. Repeated reads of the same context count each time. The cache percentage divides reads by uncached input plus cache reads and writes.
 
 OpenCode's session counters recorded $5.90, while the retained messages accounted for $5.75. The records don't explain the difference. Some models logged zero cost, and 45 assistant messages lacked token counts. These figures describe reported usage, not a provider invoice.
+
+### Model breakdown
+
+The estimated **$101.89** is what the same traffic would cost at paid API rates, keeping the observed cache usage. GPT-6.3 Astra accounts for about half the estimate despite handling only 1% of the tokens.
+
+| Stream | Model | Total tokens | Generated tokens | Recorded USD | Estimated USD |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Compiler | DeepSeek V4.1 Flash | 3,510,723,555 | 9,401,624 | $0.00 | $18.62 |
+| Compiler | Muse Ember 1.1 | 2,281,474,969 | 3,900,584 | $0.00 | $6.82 |
+| Compiler | SubQ Savant 1.4 | 776,984,160 | 651,075 | $0.00 | $8.42 |
+| Compiler | DeepSeek V4.1 Flash 1214 | 682,807,810 | 871,791 | $3.84 | $3.22 |
+| Compiler | Flint v1.1 | 24,490,803 | 33,244 | $0.00 | $0.52 |
+| Compiler | Kimi K3.1 Pro | 16,174,501 | 68,163 | $0.00 | $4.47 |
+| Compiler | GPT-6.2 Sol | 9,893,647 | 20,627 | $0.00 | $1.98 |
+| Compiler | Unattributed | 131,933,519 | 136,363 | — | $2.31 |
+| Headed OS | GPT-6 Luna | 99,137,452 | 220,175 | $1.85 | $2.06 |
+| Headed OS | GPT-6.3 Astra | 78,421,518 | 166,642 | $0.00 | $50.10 |
+| Headed OS | SubQ Savant 1.4 | 39,599,719 | 71,815 | $0.00 | $0.49 |
+| Headed OS | MAI Code 2 Flash | 3,300,943 | 7,333 | $0.05 | $0.06 |
+| Headed OS | Unattributed | 1,540,676 | 4,352 | — | $2.82 |
+
+Assistant and context-compaction records identify the model for 98.26% of tokens. Generated tokens include output and reasoning. The table groups free and paid variants of the same model and lists the dated DeepSeek build separately.
+
+The identified traffic accounts for $96.76. For the remaining $5.13, the estimate applies each stream's average rate separately to uncached input, cache reads, cache writes, and generated tokens. Totals use unrounded costs.
+
+<details>
+<summary>Pricing assumptions and rates per million tokens</summary>
+
+Rates come from the [Models.dev catalogue](https://models.dev/api.json) on December 19, 2026. The calculation multiplies each message's token counts by the corresponding USD rates. It prices reasoning at the output rate and excludes subscription fees. Flint had no paid listing, so its estimate uses SubQ Savant's rates as a proxy.
+
+| Model | Rate source | Input | Cache read | Cache write | Output |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | OpenCode | 0.12 | 0.0024 | — | 0.48 |
+| DeepSeek V4.1 Flash 1214 | OpenRouter | 0.15 | 0.003 | — | 0.60 |
+| Muse Ember 1.1 | Meta | 0.07 | 0.002 | — | 0.35 |
+| SubQ Savant 1.4 | SubQ | 0.10 | 0.01 | — | 0.50 |
+| Kimi K3.1 Pro | Moonshot AI | 2 | 0.20 | 2 | 10 |
+| GPT-6.2 Sol | OpenAI | 2 | 0.10 | 2.50 | 10 |
+| GPT-6.3 Astra | OpenAI | 8 | 0.40 | 10 | 40 |
+| GPT-6 Luna | OpenAI | 0.10 | 0.01 | 0.125 | 0.50 |
+| GPT-6 Luna above 272,000 input tokens | OpenAI | 0.20 | 0.02 | 0.25 | 0.75 |
+| MAI Code 2 Flash | GitHub Copilot | 0.10 | 0.01 | — | 0.50 |
+
+The higher Luna rate applied to 192 messages, counting cached input toward the threshold. No Sol or Astra messages crossed it. A dash in the rate table means no cache writes needed pricing.
+
+</details>
