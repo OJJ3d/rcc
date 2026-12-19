@@ -105,7 +105,6 @@ OpenCode session counters as of December 19, 2026, at 15:05:30 UTC:
 | Cache reads as a share of input | 98.82% | 98.22% | 98.80% |
 | **Recorded cost in USD** | **$3.89** | **$2.01** | **$5.90** |
 | **Estimated unsubsidised cost with caching** | **$46.36** | **$55.53** | **$101.89** |
-| Estimated cost without caching | $836.56 | $659.86 | $1,496.43 |
 
 The audit counted each development session and its descendants once. It excludes the separate testing audit and release session. Both streams were active at the cutoff, so the figures include work in progress and aren't costs per commit.
 
@@ -115,60 +114,27 @@ OpenCode's session counters recorded $5.90, while the retained messages accounte
 
 ### Model breakdown
 
-The estimated **$101.89** is what the same traffic would cost at paid API rates, keeping the observed cache usage. GPT-6.3 Astra accounts for about half the estimate despite handling only 1% of the tokens.
+The **$101.89** estimate at paid API rates includes **$60.50** for cache reads and writes. Each model's estimated total already includes its cache cost. All prices are in USD.
 
-| Stream | Model | Total tokens | Generated tokens | Recorded USD | Estimated USD |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Compiler | DeepSeek V4.1 Flash | 3,510,723,555 | 9,401,624 | $0.00 | $18.62 |
-| Compiler | Muse Ember 1.1 | 2,281,474,969 | 3,900,584 | $0.00 | $6.82 |
-| Compiler | SubQ Savant 1.4 | 776,984,160 | 651,075 | $0.00 | $8.42 |
-| Compiler | DeepSeek V4.1 Flash 1214 | 682,807,810 | 871,791 | $3.84 | $3.22 |
-| Compiler | Flint v1.1 | 24,490,803 | 33,244 | $0.00 | $0.52 |
-| Compiler | Kimi K3.1 Pro | 16,174,501 | 68,163 | $0.00 | $4.47 |
-| Compiler | GPT-6.2 Sol | 9,893,647 | 20,627 | $0.00 | $1.98 |
-| Compiler | Unattributed | 131,933,519 | 136,363 | — | $2.31 |
-| Headed OS | GPT-6 Luna | 99,137,452 | 220,175 | $1.85 | $2.06 |
-| Headed OS | GPT-6.3 Astra | 78,421,518 | 166,642 | $0.00 | $50.10 |
-| Headed OS | SubQ Savant 1.4 | 39,599,719 | 71,815 | $0.00 | $0.49 |
-| Headed OS | MAI Code 2 Flash | 3,300,943 | 7,333 | $0.05 | $0.06 |
-| Headed OS | Unattributed | 1,540,676 | 4,352 | — | $2.82 |
+| Stream | Model | Total tokens | Cache reads | Cache writes | Generated tokens | Recorded | Est. cache cost | Est. total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler | DeepSeek V4.1 Flash | 3,510,723,555 | 3,452,783,847 | 0 | 9,401,624 | $0.00 | $8.29 | $18.62 |
+| Compiler | Muse Ember 1.1 | 2,281,474,969 | 2,264,326,152 | 0 | 3,900,584 | $0.00 | $4.53 | $6.82 |
+| Compiler | SubQ Savant 1.4 | 776,984,160 | 772,598,784 | 0 | 651,075 | $0.00 | $7.73 | $8.42 |
+| Compiler | DeepSeek V4.1 Flash 1214 | 682,807,810 | 677,517,440 | 0 | 871,791 | $3.84 | $2.03 | $3.22 |
+| Compiler | Flint v1.1 | 24,490,803 | 21,624,320 | 0 | 33,244 | $0.00 | $0.22 | $0.52 |
+| Compiler | Kimi K3.1 Pro | 16,174,501 | 15,792,640 | 0 | 68,163 | $0.00 | $3.16 | $4.47 |
+| Compiler | GPT-6.2 Sol | 9,893,647 | 9,459,405 | 0 | 20,627 | $0.00 | $0.95 | $1.98 |
+| Compiler | Unattributed | 131,933,519 | 117,913,584 | 0 | 136,363 | — | $0.44 | $2.31 |
+| Headed OS | GPT-6 Luna | 99,137,452 | 98,322,238 | 594,190 | 220,175 | $1.85 | $1.91 | $2.06 |
+| Headed OS | GPT-6.3 Astra | 78,421,518 | 76,657,860 | 0 | 166,642 | $0.00 | $30.66 | $50.10 |
+| Headed OS | SubQ Savant 1.4 | 39,599,719 | 38,919,040 | 0 | 71,815 | $0.00 | $0.39 | $0.49 |
+| Headed OS | MAI Code 2 Flash | 3,300,943 | 3,027,968 | 0 | 7,333 | $0.05 | $0.03 | $0.06 |
+| Headed OS | Unattributed | 1,540,676 | 660,280 | 379,304 | 4,352 | — | $0.17 | $2.82 |
 
 Assistant and context-compaction records identify the model for 98.26% of tokens. Generated tokens include output and reasoning. The table groups free and paid variants of the same model and lists the dated DeepSeek build separately.
 
 The identified traffic accounts for $96.76. For the remaining $5.13, the estimate applies each stream's average rate separately to uncached input, cache reads, cache writes, and generated tokens. Totals use unrounded costs.
-
-### Cache usage and cost by model
-
-Cache reads and writes account for **$60.50 of the $101.89 estimate**. The other charges are $26.77 for uncached input and $14.62 for output and reasoning.
-
-| Estimated API cost | Compiler | Headed OS | Combined |
-| --- | ---: | ---: | ---: |
-| Uncached input | $11.33 | $15.45 | $26.77 |
-| Cache reads | $27.33 | $32.98 | $60.31 |
-| Cache writes | $0.00 | $0.19 | $0.19 |
-| Output and reasoning | $7.70 | $6.92 | $14.62 |
-| **Total with caching** | **$46.36** | **$55.53** | **$101.89** |
-
-The **cache cost** column below covers reads and writes only. The **without cache** column covers the entire workload. It prices every read and write as ordinary input and keeps generated tokens and context tiers unchanged.
-
-| Stream | Model | Uncached input | Cache reads | Cache writes | Cache cost | Without cache |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Compiler | DeepSeek V4.1 Flash | 48,538,084 | 3,452,783,847 | 0 | $8.29 | $424.67 |
-| Compiler | Muse Ember 1.1 | 13,248,233 | 2,264,326,152 | 0 | $4.53 | $160.80 |
-| Compiler | SubQ Savant 1.4 | 3,734,301 | 772,598,784 | 0 | $7.73 | $77.96 |
-| Compiler | DeepSeek V4.1 Flash 1214 | 4,418,579 | 677,517,440 | 0 | $2.03 | $102.81 |
-| Compiler | Flint v1.1 | 2,833,239 | 21,624,320 | 0 | $0.22 | $2.46 |
-| Compiler | Kimi K3.1 Pro | 313,698 | 15,792,640 | 0 | $3.16 | $32.89 |
-| Compiler | GPT-6.2 Sol | 413,615 | 9,459,405 | 0 | $0.95 | $19.95 |
-| Compiler | Unattributed | 13,883,572 | 117,913,584 | 0 | $0.44 | $15.02 |
-| Headed OS | GPT-6 Luna | 849 | 98,322,238 | 594,190 | $1.91 | $18.19 |
-| Headed OS | GPT-6.3 Astra | 1,597,016 | 76,657,860 | 0 | $30.66 | $632.70 |
-| Headed OS | SubQ Savant 1.4 | 608,864 | 38,919,040 | 0 | $0.39 | $3.99 |
-| Headed OS | MAI Code 2 Flash | 265,642 | 3,027,968 | 0 | $0.03 | $0.33 |
-| Headed OS | Unattributed | 496,740 | 660,280 | 379,304 | $0.17 | $4.64 |
-| **Combined** | | **90,352,432** | **7,549,603,558** | **973,494** | **$60.50** | **$1,496.43** |
-
-At the same paid rates, caching reduced the estimated cost by **$1,394.53, or 93.2%**. This comparison isolates caching from free access and subscription discounts. Costs round to cents after aggregation.
 
 <details>
 <summary>Pricing assumptions and rates per million tokens</summary>
