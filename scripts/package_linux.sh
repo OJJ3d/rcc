@@ -8,8 +8,11 @@ fi
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 output="${1:-$repo/dist}"
-version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$repo/Cargo.toml")"
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]
+version="$(sed -n 's/^version = "\([^"]*\)"[[:space:]]*$/\1/p' "$repo/Cargo.toml")"
+if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?$ ]]; then
+  printf 'Could not read the package version from %s/Cargo.toml.\n' "$repo" >&2
+  exit 1
+fi
 bundle="rcc-$version-linux-x86_64"
 
 mkdir -p -- "$output"
