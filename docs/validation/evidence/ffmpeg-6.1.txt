@@ -1,0 +1,29 @@
+rcc
+FFMPEG_CONFIGURATION=--cc=$WORK/rcc-fixes/ffmpeg-clean.Ey7nLs/rcc --extra-cflags=-I$WORK/ext-ffmpeg/shim-include --disable-asm --disable-doc --disable-ffplay --disable-autodetect --disable-network
+CC=$WORK/rcc-fixes/ffmpeg-clean.Ey7nLs/rcc
+LD=$WORK/rcc-fixes/ffmpeg-clean.Ey7nLs/rcc
+Distinct test names: 1478
+Explicit failures: 12
+Test filter-hls failed. Look at tests/data/fate/filter-hls.err for details.
+Test filter-hls-append failed. Look at tests/data/fate/filter-hls-append.err for details.
+Test acodec-mp2 failed. Look at tests/data/fate/acodec-mp2.err for details.
+Test acodec-mp2fixed failed. Look at tests/data/fate/acodec-mp2fixed.err for details.
+Test lavf-avi failed. Look at tests/data/fate/lavf-avi.err for details.
+Test lavf-asf failed. Look at tests/data/fate/lavf-asf.err for details.
+Test lavf-mkv failed. Look at tests/data/fate/lavf-mkv.err for details.
+Test lavf-mkv_attachment failed. Look at tests/data/fate/lavf-mkv_attachment.err for details.
+Test lavf-mpg failed. Look at tests/data/fate/lavf-mpg.err for details.
+Test lavf-nut failed. Look at tests/data/fate/lavf-nut.err for details.
+Test lavf-ts failed. Look at tests/data/fate/lavf-ts.err for details.
+Test lavf-wtv failed. Look at tests/data/fate/lavf-wtv.err for details.
+make: Target 'fate' not remade because of errors.
+
+GCC
+FFMPEG_CONFIGURATION=--disable-asm --disable-doc --disable-ffplay --disable-autodetect --disable-network
+CC=gcc
+LD=gcc
+Distinct test names: 1487
+Explicit failures: 0
+
+FFV1 smoke test (rcc build): codec,width,height,decoded frames
+ffv1,64,64,5

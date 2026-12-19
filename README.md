@@ -1,14 +1,89 @@
 # rcc
 
-rcc is a C compiler written in Rust. It preprocesses C, optimizes an intermediate representation, and emits assembly or ELF object files for Linux. The compiler uses the Rust standard library with no third-party crates.
+rcc is a C compiler and ELF linker written in Rust, with no third-party Rust dependencies. It targets x86, x86-64, AArch64, and RISC-V 64, emits DWARF debug information, and compiles Linux x86 real-mode C code with `-m16`.
 
-The [v0.1.0 release](https://github.com/OJJ3d/rcc/releases/tag/v0.1.0) includes a Linux x86-64 binary and C headers. The compiler also has backends for 32-bit x86, AArch64, and 64-bit RISC-V.
+| [Linux 6.9](#linux-desktop-boot-results) | [27,836 bytes](docs/boot-validation/linux-build.md) | [97.96%](docs/validation/gcc-torture.md) | [318,400](docs/validation/applications.md) | [0](Cargo.lock) | [4](src/target.rs) | [$5.90](docs/development-cost.md) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Desktop, networking, and disk persistence | Rebuilt x86 real-mode setup | GCC torture jobs passed | SQLite tests without errors | Third-party Rust crates | Architecture targets | Historical recorded AI spend |
 
-## Compile your first program
+![Linux 6.9 on x86-64, showing the BusyBox terminal and its successful interactive test](docs/boot-validation/amd64.png)
 
-Use an x86-64 Linux shell or WSL. You'll need GCC for the final link.
+## Linux desktop boot results
 
-If you downloaded the release, run these commands in the download directory. Keep `bin/` and `include/` together so rcc can find its headers.
+Linux 6.9 booted into a JWM desktop with `xterm`, BusyBox, and `xclock` on three architectures. A command typed into each graphical terminal printed the architecture and `/dev/pts/0`. The same output appeared on the serial console.
+
+| Guest | Interactive terminal | Screenshot |
+| --- | --- | --- |
+| x86-64 | `RCC_TERMINAL_OK x86_64 /dev/pts/0` | [x86-64](docs/boot-validation/amd64.png) |
+| AArch64 | `RCC_TERMINAL_OK aarch64 /dev/pts/0` | [AArch64](docs/boot-validation/arm64.png) |
+| RISC-V 64 | `RCC_TERMINAL_OK riscv64 /dev/pts/0` | [RISC-V 64](docs/boot-validation/riscv64.png) |
+
+These interactive tests used stock QEMU and checksum-verified kernel and initramfs images. In a separate x86-64 replay, rcc rebuilt 20 Linux setup C files with `-m16`. The 27,836-byte setup stage booted Linux and started `xterm` when combined with the existing kernel payload and assembly objects. See the [build scope, config, and boot transcript](docs/boot-validation/linux-build.md).
+
+### QEMU guest tests
+
+All three guests passed [HTTPS connectivity checks](docs/validation/evidence/networking.txt). Separate disk-backed guests ran package and file-transfer checks for about five minutes each. After reboot, all three [verified the stored package checksum](docs/validation/evidence/persistence.txt).
+
+| Guest | Completed disk test rounds | Disk data survived reboot | Separate cold-boot series |
+| --- | ---: | --- | ---: |
+| x86-64 | 28 | Yes | 6/6 |
+| AArch64 | 22 | Yes | 9/10 |
+| RISC-V 64 | 23 | Yes | 6/6 |
+
+The AArch64 cold-boot series recorded one kernel fault. A separate AArch64 disk run also recorded a fault, and an earlier RISC-V attempt stopped at firmware. See the [complete guest test summary](docs/validation/evidence/guest-tests.tsv) and the [desktop guide](desktop/README.md) for the local kernel and guest files needed to run the experiment. These images are not part of the release archive.
+
+## Verified capabilities
+
+| Achievement | Evidence |
+| --- | --- |
+| Linux 6.9 built from source on AArch64 and RISC-V 64; native x86 setup compiled | [Full kernel build logs, configs, compiler commits, and boot outcomes](docs/boot-validation/linux-build.md) |
+| Graphical terminal on three architectures | [Interactive output and screenshots](#linux-desktop-boot-results) |
+| Guest networking and persistent disk files | [HTTPS logs](docs/validation/evidence/networking.txt), [post-reboot checksum checks](docs/validation/evidence/persistence.txt), [validation scripts](desktop/validate) |
+| Integrated ELF linker | [Implementation, linker tests, and runnable static ELF smoke test](docs/validation/toolchain.md#elf-linking) |
+| DWARF debugging | [Emitter, readelf output, and GDB source breakpoint](docs/validation/toolchain.md#dwarf-debugging) |
+| Zero third-party Rust crates | [Cargo.lock](Cargo.lock) |
+
+## Real-world software validation
+
+| Application | Result | Evidence |
+| --- | --- | --- |
+| SQLite 3.45.3 | **0 errors out of 318,400 tests** in Tcl `veryquick` | [Run notes](docs/validation/applications.md), [complete test output](docs/validation/evidence/sqlite-veryquick.log.gz) |
+| PostgreSQL 16.4 | **216/216** core SQL regression tests passed in the local build | [Compiler metadata and test output](docs/validation/evidence/postgresql-16.4.txt) |
+| FFmpeg 6.1 | Encoded and decoded five FFV1 frames. The rcc FATE run logged 1,478 distinct tests and 12 explicit failures. | [Build options, smoke result, failures, and GCC control](docs/validation/evidence/ffmpeg-6.1.txt) |
+| QEMU 9.0.0 | rcc built the x86-64, AArch64, and RISC-V 64 emulators. All three initialized a paused machine, answered QMP, and quit. | [Build and startup results](docs/validation/evidence/qemu-9.0.0-build.txt) |
+
+These results come from several local compiler builds. The rcc-built QEMU check verifies startup and monitor commands. The desktop, networking, and disk test results in this README come from separate guest runs.
+
+## Correctness and benchmarks
+
+- **GCC C torture:** 7,557 of 7,714 jobs passed at `-O0` and `-O2`. The [complete results and replay harness](docs/validation/gcc-torture.md) record selection rules, timeouts, and failures.
+- **Release candidate:** 150 unit tests, 11 compiler regressions, and 397 GCC comparison checks passed. The comparison suite ran on both the source build and the extracted binary. The extracted binary built the example below and passed ELF visibility checks for x86-64, AArch64, and RISC-V 64. See the [release notes](RELEASE_NOTES.md).
+- **SQLite workload:** the SQLite 3.46.1 amalgamation built with rcc and passed an open, create, insert, and select smoke test. In a separate single-run SQLite 3.46.0 benchmark, the `-O2` workload took 1.84 s with rcc and 0.43 s with GCC on the same host. See the [workload and full comparison](docs/validation/benchmarks.md).
+
+## Comparison with Claude's C Compiler
+
+Both compilers are written in Rust and target four architectures. The clearest difference in the published Linux demonstrations is the x86 setup stage: rcc compiled the [real-mode C code with `-m16`](docs/boot-validation/linux-build.md), while [Anthropic reports using GCC for this stage](https://www.anthropic.com/engineering/building-c-compiler#evaluation).
+
+See the [capability comparison](docs/comparison-ccc.md) for the linker, DWARF, Linux, guest validation, and links to CCC's pinned source and build instructions.
+
+## Historical development expenditure
+
+| rcc recorded | rcc estimated at paid API rates | CCC reported API spend |
+| ---: | ---: | ---: |
+| [$5.90](docs/development-cost.md) | [$101.89](docs/development-cost.md) | [About $20,000](https://www.anthropic.com/engineering/building-c-compiler#evaluation) |
+
+The [cost audit](docs/development-cost.md) preserves the token and model breakdowns. The rcc figures cover the development streams through December 19, 2026 at 15:05:30 UTC. They do not price the newer validation milestones or measure the cost of equivalent work across both projects.
+
+## Quick start
+
+On x86-64 Linux or WSL, build from source with stable Rust:
+
+```sh
+cargo build --release --locked
+RCC="$PWD/target/release/rcc"
+```
+
+If you use the [v0.1.0 download](https://github.com/OJJ3d/rcc/releases/tag/v0.1.0), verify and extract it instead. Keep `bin/` and `include/` together.
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -16,14 +91,7 @@ tar -xzf rcc-0.1.0-linux-x86_64.tar.gz
 RCC="$PWD/rcc-0.1.0-linux-x86_64/bin/rcc"
 ```
 
-To build from source instead, install the stable Rust toolchain and run these commands from the repository root:
-
-```sh
-cargo build --release --locked
-RCC="$PWD/target/release/rcc"
-```
-
-In the same shell, compile a C file with rcc and link it with GCC:
+Compile a program and link it with GCC:
 
 ```sh
 cat > hello.c <<'EOF'
@@ -42,32 +110,20 @@ gcc -no-pie hello.o -o hello
 ./hello
 ```
 
-You should see `Hello from rcc!`.
+The program prints `Hello from rcc!`. Use `"$RCC" -E hello.c` to inspect preprocessed output, `"$RCC" -S hello.c` for assembly, or `"$RCC" -dumpmachine` for the target. `rcc --version` reports `14.2.0` for GCC compatibility. The package version is in [Cargo.toml](Cargo.toml).
 
-## Inspect the compiler output
-
-| Command | Result |
-| --- | --- |
-| `"$RCC" -E hello.c` | Print the preprocessed C source. |
-| `"$RCC" -S hello.c -o hello.s` | Write assembly to `hello.s`. |
-| `"$RCC" -dumpmachine` | Print the target triple. |
-
-`rcc --version` reports `14.2.0` for GCC compatibility. Check [Cargo.toml](Cargo.toml) for the rcc package version.
-
-## Run the tests
-
-From the repository root, run the Rust tests and the Linux comparison suite:
+### Run the tests
 
 ```sh
 cargo test --locked
 bash scripts/test_wsl.sh
 ```
 
-The [comparison suite](scripts/test_wsl.sh) compiles C programs with rcc and GCC and compares their exit codes. It also checks optimized builds, preprocessing, and assembly output. Each run prints the location of its results and compiler logs. If the host cannot execute 32-bit programs, the suite reports that subset as skipped.
+The comparison script prints the results and log paths. Pass an extracted rcc executable as an argument to test an archive build. The script skips its 32-bit execution checks on hosts that cannot run them.
 
-## Build a release archive
+### Build a release archive
 
-On x86-64 Linux, install Rust through rustup and make sure `readelf` is available. Run the following from the repository root:
+On x86-64 Linux, install Rust via rustup and make `readelf` available:
 
 ```sh
 rustup component add rust-docs
@@ -75,190 +131,8 @@ rustup target add x86_64-unknown-linux-musl
 bash scripts/package_linux.sh
 ```
 
-The script reads the version from `Cargo.toml` and writes the archive and `SHA256SUMS` to `dist/rcc-<version>-linux-x86_64/`. You can pass another output parent directory. The archive contains a statically linked compiler, bundled C headers, the [rcc MIT license](LICENSE), and Rust runtime notices. The `rcc` executable does not use the host's glibc. The first-program example still needs GCC for linking.
+The script writes a statically linked compiler, bundled headers, license notices, and `SHA256SUMS` under `dist/`. See [release notes](RELEASE_NOTES.md) for the v0.1.1 candidate.
 
-Extract the archive and repeat the first-program example with the extracted binary. To run the GCC comparison and ELF visibility checks against that binary, pass its path to `bash scripts/test_wsl.sh "$RCC"` and `bash desktop/check-visibility "$RCC"`.
+## Architecture and limitations
 
-## Release candidate validation
-
-The [v0.1.1 release candidate](RELEASE_NOTES.md) was tested on x86-64 Linux under WSL on December 19, 2026. The GitHub download linked above is v0.1.0.
-
-| Check | Result |
-| --- | ---: |
-| Rust unit tests | 150/150 |
-| Compiler regression tests | 11/11 |
-| GCC comparison: execution | 48/48 |
-| GCC comparison: compile only | 144/144 |
-| GCC comparison: execution across optimization levels | 144/144 |
-| Preprocessing and assembly output | 48/48 |
-| 32-bit execution | 13/13 |
-| ELF symbol visibility and relocations | 3/3 targets |
-| Archive checksum, extraction, and first-program example | Passed |
-
-The 397 comparison checks passed against both the source build and the extracted release binary. The ELF checks used the packaged compiler to produce objects for x86-64, AArch64, and RISC-V 64.
-
-## Linux desktop boot results
-
-The `headed-os` branch was merged into `main` in [`10fae1b`](https://github.com/OJJ3d/rcc/commit/10fae1b). On December 19, 2026, all three QEMU guests booted Linux 6.9 and opened a BusyBox shell in `xterm`. A command typed into each graphical terminal printed the guest architecture and terminal device. The same output appeared in the serial logs:
-
-```text
-RCC_TERMINAL_OK x86_64 /dev/pts/0
-RCC_TERMINAL_OK aarch64 /dev/pts/0
-RCC_TERMINAL_OK riscv64 /dev/pts/0
-```
-
-Screenshots: [x86-64](docs/boot-validation/amd64.png), [AArch64](docs/boot-validation/arm64.png), and [RISC-V 64](docs/boot-validation/riscv64.png).
-
-The kernel and initramfs checksums matched for all three guests. The boot test used existing images. It did not rebuild the kernels with the v0.1.1 compiler. See the [desktop guide](desktop/README.md) for the local files and QEMU setup.
-
-<details>
-<summary>Historical validation and development statistics</summary>
-
-## Validation and benchmarks
-
-These results come from rcc at commit `126cf23` on 2026-12-19. The host was x86-64 Linux under WSL on an AMD Ryzen 9 8940HX, with Rust 1.100.1 and GCC 15.2.0.
-
-### Repository tests
-
-| Check | Result |
-| --- | ---: |
-| Rust unit tests | 150/150 |
-| Compiler regression tests | 11/11 |
-| GCC comparison: execution | 48/48 |
-| Compile only | 144/144 |
-| Optimized execution | 144/144 |
-| Preprocessing and assembly | 48/48 |
-| 32-bit execution | 13/13 |
-| Symbol visibility and relocations | 3/3 targets |
-
-The 397 comparison checks reuse C programs across modes. The compiler passed the visibility checks for x86-64, AArch64, and RISC-V 64.
-
-### GCC C torture
-
-The [GCC 17 C torture suite](https://gcc.gnu.org/onlinedocs/gccint/c-torture.html) at `b450cd3fd` ran with rcc at `-O0` and `-O2` across the execute, compile, ieee, and builtins groups. A pass means the case compiled, linked, and exited 0 within the limits.
-
-| Category | Count |
-| --- | ---: |
-| pass | 7,557 |
-| build-error | 103 |
-| nonzero exit | 50 |
-| timeout | 4 |
-| Total | 7,714 |
-
-The suite has 3,857 test files. Each file runs twice, once per optimization level, for 7,714 jobs. The harness skips cases that require unsupported target features or flags such as `-m32`, `-fwrapv`, or `-march`, and applies a 90 s compile limit and a 10 s run limit.
-
-### SQLite
-
-| Check | Result |
-| --- | --- |
-| SQLite 3.46.1 amalgamation compiled by rcc | pass |
-| Driver smoke test: open, create, insert, select | pass, 2 rows returned |
-| TCL veryquick suite (testfixture built by rcc) | 0 errors out of 318,400 tests |
-
-The driver test links `sqlite3.c` compiled with `rcc -O2` against a small C driver. It prints `libversion=3.46.1` and the rows `id=1;name=alice;val=1.5` and `id=2;name=bob;val=2.25`.
-
-The veryquick suite used SQLite 3.45.3 test sources. The test harness, `tclsqlite.c`, and the SQLite core were compiled by rcc into `testfixture`, which ran `test/veryquick.test` on 2026-12-19.
-
-### SQLite speed benchmark
-
-The benchmark compiles the SQLite 3.46.0 amalgamation with each compiler at `-O0` and `-O2`. It then runs the same SQL workload in both binaries, with a 100,000-row table, aggregates, sorts, indexes, joins, updates, and deletes. Elapsed time is wall clock for one run each.
-
-| Binary | -O0 elapsed | -O2 elapsed | -O0 peak RSS | -O2 peak RSS | -O0 size | -O2 size |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GCC 15.2.0 | 1.69 s | 0.43 s | 7.9 MB | 7.6 MB | 1,668,160 bytes | 1,448,096 bytes |
-| rcc | 3.56 s | 1.84 s | 13.8 MB | 9.2 MB | 8,476,200 bytes | 2,756,304 bytes |
-
-Both compilers passed all 5 crash tests that the benchmark script defines, with no crashed binary. Both runs used the same machine and session. The figures are one run per binary and optimization level, so they are a ballpark, not a tuned comparison.
-
-## Project statistics
-
-### Merge validation
-
-These results cover the merge of `main` at `207404d` and `headed-os` at `4d308fc` on December 19, 2026. The host was x86-64 Linux under WSL.
-
-| Check | Result |
-| --- | ---: |
-| Rust unit tests | 150/150 |
-| Compiler regression tests | 11/11 |
-| GCC comparison: execution | 48/48 |
-| Compile only | 144/144 |
-| Optimized execution | 144/144 |
-| Preprocessing and assembly | 48/48 |
-| 32-bit execution | 13/13 |
-| Symbol visibility and relocations | 3/3 targets |
-| QEMU desktop boots | 3/3 guests |
-
-The 397 comparison checks reuse C programs across modes. The merged compiler passed the [visibility checks](desktop/check-visibility) for x86-64, AArch64, and RISC-V 64. It also passed the x86-64 register, loop, and GS segment examples.
-
-The [boot tests](desktop/test-boot) used existing kernels and guest images on all three architectures. They checked the clock, HTTPS, VNC, JWM, xterm, and xclock. They did not rebuild the kernels with the merged compiler or test interactive input.
-
-### Development tokens and cost
-
-OpenCode session counters as of December 19, 2026, at 15:05:30 UTC:
-
-| Metric | Compiler | Headed OS | Combined |
-| --- | ---: | ---: | ---: |
-| Sessions including subagents | 65 | 2 | 67 |
-| Uncached input tokens | 87,383,321 | 2,969,111 | 90,352,432 |
-| Cache reads | 7,332,016,172 | 217,587,386 | 7,549,603,558 |
-| Cache writes | 0 | 973,494 | 973,494 |
-| Output tokens | 5,711,448 | 258,045 | 5,969,493 |
-| Reasoning tokens | 9,372,023 | 212,272 | 9,584,295 |
-| **Total tokens including cache traffic** | **7,434,482,964** | **222,000,308** | **7,656,483,272** |
-| Cache reads as a share of input | 98.82% | 98.22% | 98.80% |
-| **Recorded cost in USD** | **$3.89** | **$2.01** | **$5.90** |
-| **Estimated unsubsidised cost with caching** | **$46.36** | **$55.53** | **$101.89** |
-
-The audit counted each development session and its descendants once. It excludes the separate testing audit and release session. Both streams were active at the cutoff, so the figures include work in progress and aren't costs per commit.
-
-The total sums all five token categories. Repeated reads of the same context count each time. The cache percentage divides reads by uncached input plus cache reads and writes.
-
-OpenCode's session counters recorded $5.90, while the retained messages accounted for $5.75. The records don't explain the difference. Some models logged zero cost, and 45 assistant messages lacked token counts. These figures describe reported usage, not a provider invoice.
-
-### Model breakdown
-
-The **$101.89** estimate at paid API rates includes **$60.50** for cache reads and writes. Each model's estimated total already includes its cache cost. All prices are in USD.
-
-| Stream | Model | Total tokens | Cache reads | Cache writes | Generated tokens | Recorded | Est. cache cost | Est. total |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compiler | DeepSeek V4.1 Flash | 3,510,723,555 | 3,452,783,847 | 0 | 9,401,624 | $0.00 | $8.29 | $18.62 |
-| Compiler | Muse Ember 1.1 | 2,281,474,969 | 2,264,326,152 | 0 | 3,900,584 | $0.00 | $4.53 | $6.82 |
-| Compiler | SubQ Savant 1.4 | 776,984,160 | 772,598,784 | 0 | 651,075 | $0.00 | $7.73 | $8.42 |
-| Compiler | DeepSeek V4.1 Flash 1214 | 682,807,810 | 677,517,440 | 0 | 871,791 | $3.84 | $2.03 | $3.22 |
-| Compiler | Flint v1.1 | 24,490,803 | 21,624,320 | 0 | 33,244 | $0.00 | $0.22 | $0.52 |
-| Compiler | Kimi K3.1 Pro | 16,174,501 | 15,792,640 | 0 | 68,163 | $0.00 | $3.16 | $4.47 |
-| Compiler | GPT-6.2 Sol | 9,893,647 | 9,459,405 | 0 | 20,627 | $0.00 | $0.95 | $1.98 |
-| Compiler | Unattributed | 131,933,519 | 117,913,584 | 0 | 136,363 | — | $0.44 | $2.31 |
-| Headed OS | GPT-6 Luna | 99,137,452 | 98,322,238 | 594,190 | 220,175 | $1.85 | $1.91 | $2.06 |
-| Headed OS | GPT-6.3 Astra | 78,421,518 | 76,657,860 | 0 | 166,642 | $0.00 | $30.66 | $50.10 |
-| Headed OS | SubQ Savant 1.4 | 39,599,719 | 38,919,040 | 0 | 71,815 | $0.00 | $0.39 | $0.49 |
-| Headed OS | MAI Code 2 Flash | 3,300,943 | 3,027,968 | 0 | 7,333 | $0.05 | $0.03 | $0.06 |
-| Headed OS | Unattributed | 1,540,676 | 660,280 | 379,304 | 4,352 | — | $0.17 | $2.82 |
-
-Assistant and context-compaction records identify the model for 98.26% of tokens. Generated tokens include output and reasoning. The table groups free and paid variants of the same model and lists the dated DeepSeek build separately.
-
-The identified traffic accounts for $96.76. For the remaining $5.13, the estimate applies each stream's average rate separately to uncached input, cache reads, cache writes, and generated tokens. Totals use unrounded costs.
-
-<details>
-<summary>Pricing assumptions and rates per million tokens</summary>
-
-Rates come from the [Models.dev catalogue](https://models.dev/api.json) on December 19, 2026. The calculation multiplies each message's token counts by the corresponding USD rates. It prices reasoning at the output rate and excludes subscription fees. Flint had no paid listing, so its estimate uses SubQ Savant's rates as a proxy.
-
-| Model | Rate source | Input | Cache read | Cache write | Output |
-| --- | --- | ---: | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash | OpenCode | 0.12 | 0.0024 | — | 0.48 |
-| DeepSeek V4.1 Flash 1214 | OpenRouter | 0.15 | 0.003 | — | 0.60 |
-| Muse Ember 1.1 | Meta | 0.07 | 0.002 | — | 0.35 |
-| SubQ Savant 1.4 | SubQ | 0.10 | 0.01 | — | 0.50 |
-| Kimi K3.1 Pro | Moonshot AI | 2 | 0.20 | 2 | 10 |
-| GPT-6.2 Sol | OpenAI | 2 | 0.10 | 2.50 | 10 |
-| GPT-6.3 Astra | OpenAI | 8 | 0.40 | 10 | 40 |
-| GPT-6 Luna | OpenAI | 0.10 | 0.01 | 0.125 | 0.50 |
-| GPT-6 Luna above 272,000 input tokens | OpenAI | 0.20 | 0.02 | 0.25 | 0.75 |
-| MAI Code 2 Flash | GitHub Copilot | 0.10 | 0.01 | — | 0.50 |
-
-The higher Luna rate applied to 192 messages, counting cached input toward the threshold. No Sol or Astra messages crossed it. A dash in the rate table means no cache writes needed pricing.
-
-</details>
-
-</details>
+See [compiler architecture](docs/architecture.md) for the path from C to ELF and [known limits](docs/limitations.md) for what the tests do not cover.

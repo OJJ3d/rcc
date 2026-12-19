@@ -1,0 +1,13 @@
+Compiler baseline: 94f6f2fca7ec916fdbaf83b2b465cf906d12d25b
+Rebuilt Linux 6.9 x86 setup C objects with rcc -m16:
+a20.o cmdline.o cpu.o cpucheck.o cpuflags.o early_serial_console.o edd.o main.o memory.o pm.o printf.o regs.o string.o tty.o version.o video-bios.o video-mode.o video-vesa.o video-vga.o video.o
+setup.bin size: 27836 bytes
+3601140aed57ca121876c2abe461be55f015cee95802571319f406587f114bfa  setup.bin
+93b3d1ff6f9ba2f5f5ccbf287670c2630ea39060ad13e589e385c5238ca7684f  bzImage
+
+Boot transcript excerpt:
+Linux version 6.9.0 ([build host]) (rcc (GCC-compatible C compiler) 14.2.0, GNU ld (GNU Binutils for Ubuntu) 2.46) #35 Fri Dec 18 11:26:30 CET 2026
+Run /start as init process
+CLOCK_OK 1797703756
+ vncext:      created VNC server for screen 0
+   41 root     xterm -title RCC Linux -geometry 88x25+36+44 -bg #121d30 -fg #e0
