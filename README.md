@@ -27,11 +27,13 @@ In the same shell, compile a C file with rcc and link it with GCC:
 
 ```sh
 cat > hello.c <<'EOF'
+#include <stddef.h>
+
 extern int puts(const char *);
 
 int main(void) {
-	puts("Hello from rcc!");
-	return 0;
+	const char *message = "Hello from rcc!";
+	return message == NULL || puts(message) < 0;
 }
 EOF
 
@@ -61,7 +63,56 @@ cargo test --locked
 bash scripts/test_wsl.sh
 ```
 
-The [comparison suite](scripts/test_wsl.sh) compiles C programs with rcc and GCC and compares their exit codes. It also checks optimized builds, preprocessing, and assembly output. See `/tmp/rcc-tests/results.txt` for individual results.
+The [comparison suite](scripts/test_wsl.sh) compiles C programs with rcc and GCC and compares their exit codes. It also checks optimized builds, preprocessing, and assembly output. Each run prints the location of its results and compiler logs. If the host cannot execute 32-bit programs, the suite reports that subset as skipped.
+
+## Build a release archive
+
+On x86-64 Linux, install Rust through rustup and make sure `readelf` is available. Run the following from the repository root:
+
+```sh
+rustup component add rust-docs
+rustup target add x86_64-unknown-linux-musl
+bash scripts/package_linux.sh
+```
+
+The script reads the version from `Cargo.toml` and writes the archive and `SHA256SUMS` to `dist/rcc-<version>-linux-x86_64/`. You can pass another output parent directory. The archive contains a statically linked compiler, bundled C headers, the [rcc MIT license](LICENSE), and Rust runtime notices. The `rcc` executable does not use the host's glibc. The first-program example still needs GCC for linking.
+
+Extract the archive and repeat the first-program example with the extracted binary. To run the GCC comparison and ELF visibility checks against that binary, pass its path to `bash scripts/test_wsl.sh "$RCC"` and `bash desktop/check-visibility "$RCC"`.
+
+## Release candidate validation
+
+The [v0.1.1 release candidate](RELEASE_NOTES.md) was tested on x86-64 Linux under WSL on December 19, 2026. The GitHub download linked above is v0.1.0.
+
+| Check | Result |
+| --- | ---: |
+| Rust unit tests | 150/150 |
+| Compiler regression tests | 11/11 |
+| GCC comparison: execution | 48/48 |
+| GCC comparison: compile only | 144/144 |
+| GCC comparison: execution across optimization levels | 144/144 |
+| Preprocessing and assembly output | 48/48 |
+| 32-bit execution | 13/13 |
+| ELF symbol visibility and relocations | 3/3 targets |
+| Archive checksum, extraction, and first-program example | Passed |
+
+The 397 comparison checks passed against both the source build and the extracted release binary. The ELF checks used the packaged compiler to produce objects for x86-64, AArch64, and RISC-V 64.
+
+## Linux desktop boot results
+
+The `headed-os` branch was merged into `main` in [`10fae1b`](https://github.com/OJJ3d/rcc/commit/10fae1b). On December 19, 2026, all three QEMU guests booted Linux 6.9 and opened a BusyBox shell in `xterm`. A command typed into each graphical terminal printed the guest architecture and terminal device. The same output appeared in the serial logs:
+
+```text
+RCC_TERMINAL_OK x86_64 /dev/pts/0
+RCC_TERMINAL_OK aarch64 /dev/pts/0
+RCC_TERMINAL_OK riscv64 /dev/pts/0
+```
+
+Screenshots: [x86-64](docs/boot-validation/amd64.png), [AArch64](docs/boot-validation/arm64.png), and [RISC-V 64](docs/boot-validation/riscv64.png).
+
+The kernel and initramfs checksums matched for all three guests. The boot test used existing images. It did not rebuild the kernels with the v0.1.1 compiler. See the [desktop guide](desktop/README.md) for the local files and QEMU setup.
+
+<details>
+<summary>Historical validation and development statistics</summary>
 
 ## Validation and benchmarks
 
@@ -118,10 +169,6 @@ The benchmark compiles the SQLite 3.46.0 amalgamation with each compiler at `-O0
 | rcc | 3.56 s | 1.84 s | 13.8 MB | 9.2 MB | 8,476,200 bytes | 2,756,304 bytes |
 
 Both compilers passed all 5 crash tests that the benchmark script defines, with no crashed binary. Both runs used the same machine and session. The figures are one run per binary and optimization level, so they are a ballpark, not a tuned comparison.
-
-## Linux desktop experiment
-
-The [desktop guide](desktop/README.md) explains how to boot Linux desktops under QEMU on x86-64, ARM64, and RISC-V. The scripts depend on local kernel trees and guest filesystems that aren't in the repository.
 
 ## Project statistics
 
@@ -211,5 +258,7 @@ Rates come from the [Models.dev catalogue](https://models.dev/api.json) on Decem
 | MAI Code 2 Flash | GitHub Copilot | 0.10 | 0.01 | — | 0.50 |
 
 The higher Luna rate applied to 192 messages, counting cached input toward the threshold. No Sol or Astra messages crossed it. A dash in the rate table means no cache writes needed pricing.
+
+</details>
 
 </details>
