@@ -506,7 +506,7 @@ impl Linker {
                 phdrs.push(SegDesc { ty: PT_TLS_, flags: 4, offset: start_off, vaddr: start_addr, filesz: file_end - start_off, memsz: mem_end - start_off, align: max_align });
             }
         }
-        phdrs.push(SegDesc { ty: PT_GNU_STACK, flags: 6, offset: 0, vaddr: 0, filesz: 0, memsz: 0, align: 0x10 });
+        phdrs.push(SegDesc { ty: PT_GNU_STACK, flags: if self.exec_stack { 7 } else { 6 }, offset: 0, vaddr: 0, filesz: 0, memsz: 0, align: 0x10 });
         if phdrs.len() as u64 != self.phnum {
             return Err(format!("internal phdr count mismatch: built {} computed {}", phdrs.len(), self.phnum));
         }

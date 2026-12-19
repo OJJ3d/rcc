@@ -267,3 +267,57 @@ int main(void) {
     assert_eq!(compile_and_run("load_fuse_o1", src, "-O1"), 0);
     assert_eq!(compile_and_run("load_fuse_o2", src, "-O2"), 0);
 }
+
+#[test]
+fn constant_cast_to_bool_normalizes_to_zero_or_one() {
+    // Constant evaluation of a cast to _Bool must produce 0 or 1, and float
+    // operands must convert by nonzero-ness, not integer truncation.
+    // PostgreSQL's configure stdbool probe uses `(bool)0.5 == true` in an
+    // array size; failing it forced bool to be unsigned char and broke
+    // BM_VALID return values.
+    let src = r#"
+#define bool _Bool
+#define true 1
+#define false 0
+char a[(bool)0.5 == true ? 1 : -1];
+char b[(_Bool)0.5 == 1 ? 1 : -1];
+char c[(_Bool)0.0 == false ? 1 : -1];
+char d[(_Bool)-0.0 == false ? 1 : -1];
+char e[(_Bool)1e-300 ? 1 : -1];
+char f[(bool)2.5 == 1 ? 1 : -1];
+char g[(bool)256 == 1 ? 1 : -1];
+_Bool g1 = (_Bool)0.5;
+_Bool g2 = (_Bool)0.0;
+_Bool g3 = (bool)1e-300;
+_Bool g4 = (bool)2.5;
+int main(void) {
+  if ((int)g1 != 1 || (int)g2 != 0 || (int)g3 != 1 || (int)g4 != 1) return 1;
+  if (sizeof(a) != 1 || sizeof(f) != 1 || sizeof(g) != 1) return 2;
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("boolcast_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("boolcast_o2", src, "-O2"), 0);
+}
+
+#[test]
+fn nested_function_trampoline_passes_static_chain() {
+    // GCC nested function: taking the address must build a trampoline that
+    // loads the static chain into %r10 before jumping to the nested body,
+    // so indirect calls through a function pointer see the captured locals.
+    let src = r#"
+void abort(void);
+int f0(int (*fn)(int *), int *p) { return (*fn)(p); }
+int f1(void) {
+  int i = 0;
+  int f2(int *p) { i = 1; return *p + 1; }
+  return f0(f2, &i);
+}
+int main(void) {
+  if (f1() != 2) abort();
+  return 0;
+}
+"#;
+    assert_eq!(compile_and_run("nested_tramp_o0", src, "-O0"), 0);
+    assert_eq!(compile_and_run("nested_tramp_o2", src, "-O2"), 0);
+}

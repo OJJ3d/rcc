@@ -717,6 +717,8 @@ impl<'a> Lowerer<'a> {
             IrConst::Float(f) => {
                 if nt.is_float() {
                     IrConst::Float(f)
+                } else if matches!(nt.kind, TypeKind::Bool) {
+                    IrConst::Int(if f != 0.0 { 1 } else { 0 })
                 } else if nt.is_integer() {
                     IrConst::Int(self.trunc_to(f as i128, &nt))
                 } else {

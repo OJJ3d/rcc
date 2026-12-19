@@ -109,15 +109,15 @@ impl<'a> Lowerer<'a> {
                     return LValue { addr: a, ty: Type::int(32, true), bf: None };
                 }
                 if let Some(info) = self.lookup_nested(name) {
-                    // Address of a nested function taken as a value. Calls
-                    // through it cannot set the static chain (no trampoline
-                    // yet); direct calls by name are handled in eval_call_node.
+                    // Address of a nested function taken as a value: the
+                    // trampoline loads the static chain into %r10 and jumps
+                    // to the out-of-line nested body.
                     let fty = match &info.sig {
                         Some(sg) => Type::func(sg.ret.clone(), sg.params.clone(), sg.variadic),
                         None => Type::func(Type::int(32, true), vec![], true),
                     };
-                    let a = self.const_global(&info.mangled, 0, Type::ptr(fty.clone()), span);
-                    return LValue { addr: a, ty: fty, bf: None };
+                    let tramp = self.make_nested_trampoline(&info.mangled, &fty, info.chain, span);
+                    return LValue { addr: tramp, ty: fty, bf: None };
                 }
                 // Undeclared identifier used as a value: diagnose like GCC
                 // (configure probes rely on the failure). Keep the implicit

@@ -1148,17 +1148,22 @@ pub fn const_eval_int(
         }
         ExprKind::Ident(name) => enum_const(name),
         ExprKind::Cast { ty, expr } => {
-            let v = const_eval_int(expr, env, enum_const, structs, model)?;
-            if ty.is_float() {
-                Some(v as i128)
-            } else if let TypeKind::Int { bits, signed, .. } = ty.kind {
-                Some(truncate_int(v as u128, bits, signed) as i128)
-            } else if ty.is_pointer() {
-                Some(v)
-            } else if ty.is_integer() {
-                Some(v)
+            let src_ty = type_of(expr, env, enum_const, structs, model);
+            let v = if src_ty.is_float() {
+                let fv = const_eval_float(expr, env, enum_const, structs, model)?;
+                if matches!(ty.kind, TypeKind::Bool) {
+                    return Some(if fv != 0.0 { 1 } else { 0 });
+                }
+                fv as i128
             } else {
-                Some(v)
+                const_eval_int(expr, env, enum_const, structs, model)?
+            };
+            match &ty.kind {
+                TypeKind::Bool => Some(if v != 0 { 1 } else { 0 }),
+                TypeKind::Float { .. } => Some(v),
+                TypeKind::Int { bits, signed, .. } => Some(truncate_int(v as u128, *bits, *signed) as i128),
+                TypeKind::Enum(_) => Some(truncate_int(v as u128, model.int_size as u32 * 8, true) as i128),
+                _ => Some(v),
             }
         }
         ExprKind::Unary { op, expr } => {
@@ -1408,6 +1413,8 @@ pub fn const_eval_float(
             let v = const_eval_float(expr, env, enum_const, structs, model)?;
             Some(if matches!(ty.kind, TypeKind::Float { bits: 32 }) {
                 (v as f32) as f64
+            } else if matches!(ty.kind, TypeKind::Bool) {
+                if v != 0.0 { 1.0 } else { 0.0 }
             } else if ty.is_integer() {
                 let iv = v as i128;
                 let (bits, signed) = match &ty.kind {

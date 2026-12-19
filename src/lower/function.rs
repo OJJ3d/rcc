@@ -635,6 +635,9 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn lower_switch(&mut self, cond: &Expr, body: &Stmt, span: Span) {
         let (cv, ct) = self.eval_expr(cond);
+        if !self.norm(&ct).is_integer() && self.pending_error.is_none() {
+            self.pending_error = Some(self.err(span, "switch quantity not an integer"));
+        }
         let switch_val = if ct.is_integer() { self.convert(cv, &ct, &promote_int(&self.norm(&ct), &self.model), span) } else { cv };
         // collect cases
         let mut recs: Vec<(usize, Vec<i128>)> = Vec::new();

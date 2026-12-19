@@ -627,6 +627,7 @@ struct Linker {
     synth_values: HashMap<String, u64>,
     need_got_base: bool,
     got_table_ref: bool,
+    exec_stack: bool,
     scan_errors: Vec<String>,
     dynamic_out: bool,
     et_dyn: bool,

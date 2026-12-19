@@ -153,6 +153,7 @@ impl Linker {
             synth_values: HashMap::new(),
             need_got_base: false,
             got_table_ref: false,
+            exec_stack: false,
             scan_errors: Vec::new(),
             dynamic_out,
             et_dyn,
@@ -174,6 +175,7 @@ impl Linker {
         if lk.objs.is_empty() {
             return Err("no input objects".to_string());
         }
+        lk.exec_stack = lk.objs.iter().any(|o| o.ef.symbols.iter().any(|s| s.name == "__rcc_needs_execstack" && s.shndx != 0));
         Ok(lk)
     }
 

@@ -424,6 +424,45 @@ impl<'a> Lowerer<'a> {
         bound.pop();
     }
 
+    /// Build an x86-64 GCC-style nested-function trampoline on the stack:
+    ///   movabs $func, %r10 ; movabs $chain, %r11 ; jmp *%r11
+    /// Taking the address of a nested function yields this trampoline so
+    /// indirect calls through it establish the static chain in %r10.
+    pub(super) fn make_nested_trampoline(&mut self, mangled: &str, fty: &Type, chain: ValueId, span: Span) -> ValueId {
+        let u8ty = Type::int(8, false);
+        let arr_ty = Type { kind: TypeKind::Array { elem: Box::new(u8ty.clone()), len: ArrayLen::Const(24) }, quals: Default::default(), align_override: None, is_vector: false, noreturn: false };
+        let tramp = self.alloca_temp(&arr_ty, span);
+        let pty = Type::ptr(u8ty.clone());
+        for (off, b) in [(0i64, 0x49u8), (1, 0xba), (10, 0x49), (11, 0xbb), (20, 0x41), (21, 0xff), (22, 0xe3)] {
+            let p = self.ptr_add_offset(tramp, off, pty.clone(), span);
+            let v = self.const_int(b as i128, u8ty.clone(), span);
+            self.emit(InstrKind::Store { ptr: p, val: v }, u8ty.clone(), span);
+        }
+        let fval = self.const_global(mangled, 0, Type::ptr(fty.clone()), span);
+        let p2 = self.ptr_add_offset(tramp, 2, pty.clone(), span);
+        self.store_val(p2, chain, &pty, span);
+        let p12 = self.ptr_add_offset(tramp, 12, pty.clone(), span);
+        self.store_val(p12, fval, &pty, span);
+        // The trampoline executes from the stack: mark the output ELF's
+        // PT_GNU_STACK executable (as GCC does for nested functions).
+        if !self.out.globals.iter().any(|g| g.name == "__rcc_needs_execstack") {
+            self.out.globals.push(IrGlobal {
+                name: "__rcc_needs_execstack".to_string(),
+                ty: u8ty,
+                is_static: false,
+                weak: true,
+                common: false,
+                is_thread_local: false,
+                section: None,
+                init: Some(IrConst::Int(0)),
+                alias: None,
+                used: false,
+                align_override: None,
+            });
+        }
+        tramp
+    }
+
     /// Register a nested function definition encountered in the enclosing
     /// function: analyze captures, build the static chain in the enclosing
     /// IR, register the name for call sites, and queue out-of-line lowering.
