@@ -1,6 +1,6 @@
 #!/bin/bash
 set -u
-cd /home/olive/k/linux-6.9 || exit 1
+cd "$HOME/k/linux-6.9" || exit 1
 echo "=== arch/Kconfig 55-95 ==="
 sed -n '55,95p' arch/Kconfig
 echo "=== all OBJTOOL occurrences with 3 lines context ==="

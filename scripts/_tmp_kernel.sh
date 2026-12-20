@@ -1,8 +1,8 @@
 #!/bin/bash
 # temporary: fetch linux 6.9 and prepare a 64-bit tinyconfig
 set -u
-mkdir -p /home/olive/k
-cd /home/olive/k || exit 1
+mkdir -p "$HOME/k"
+cd "$HOME/k" || exit 1
 if [ ! -f linux-6.9.tar.xz ]; then
   curl -fL --retry 3 -o linux-6.9.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.9.tar.xz || exit 1
 fi

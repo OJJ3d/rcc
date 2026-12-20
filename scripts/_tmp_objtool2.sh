@@ -1,6 +1,6 @@
 #!/bin/bash
 set -u
-cd /home/olive/k/linux-6.9 || exit 1
+cd "$HOME/k/linux-6.9" || exit 1
 for spec in arch/x86/Kconfig:1835:1860 arch/x86/Kconfig:2510:2540 arch/x86/Kconfig:2595:2610 arch/Kconfig:1205:1220 arch/Kconfig:1475:1490; do
   f=${spec%%:*}; rest=${spec#*:}; a=${rest%%:*}; b=${rest##*:}
   echo "===== $f $a-$b ====="

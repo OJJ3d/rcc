@@ -1,6 +1,6 @@
 #!/bin/bash
 set -u
-cd /home/olive/k/linux-6.9 || exit 1
+cd "$HOME/k/linux-6.9" || exit 1
 echo "=== objtool-related config ==="
 grep -nE 'OBJTOOL|STACK_VALIDATION|UNWINDER|IBT|SHADOW_STACK|RETHUNK|SLS|RETPOLINE|CFI|LTO|FTRACE|X86_KERNEL' .config || true
 echo "=== Kconfig defines ==="
